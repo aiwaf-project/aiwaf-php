@@ -10,7 +10,7 @@ services:
       PORT: 8081
       AIWAF_ACCESS_LOG: /workspace/resources/access.log
       AIWAF_MIN_AI_LOGS: "10000"
-      AIWAF_DISABLE_AI: "true"
+      AIWAF_DISABLE_AI: "false"
       AIWAF_RATE_LIMIT_BACKEND: db
       AIWAF_RATE_LIMIT_DB_PATH: /workspace/resources/rate_limit.sqlite
     depends_on:
@@ -30,7 +30,7 @@ services:
       PORT: 8082
       AIWAF_ACCESS_LOG: /workspace/resources/access.log
       AIWAF_MIN_AI_LOGS: "10000"
-      AIWAF_DISABLE_AI: "true"
+      AIWAF_DISABLE_AI: "false"
       AIWAF_RATE_LIMIT_BACKEND: db
       AIWAF_RATE_LIMIT_DB_PATH: /workspace/resources/rate_limit.sqlite
     depends_on:
@@ -50,7 +50,7 @@ services:
       PORT: 8083
       AIWAF_ACCESS_LOG: /workspace/resources/access.log
       AIWAF_MIN_AI_LOGS: "10000"
-      AIWAF_DISABLE_AI: "true"
+      AIWAF_DISABLE_AI: "false"
       AIWAF_RATE_LIMIT_BACKEND: db
       AIWAF_RATE_LIMIT_DB_PATH: /workspace/resources/rate_limit.sqlite
     depends_on:

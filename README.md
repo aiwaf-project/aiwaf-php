@@ -6,20 +6,31 @@ This README is an end-to-end guide: install, integrate, train, tune, validate, a
 
 ## What You Get
 
-- Header profile validation
-- IP blocking and allowlisting helpers
-- Rate limiting with pluggable backends
-- Dynamic keyword detection
-- UUID tamper checks
-- Honeypot checks
-- Isolation Forest anomaly scoring
-- Log-based trainer with telemetry and route-awareness hooks
+- **AST-based Route Discovery**: Parses PHP, Laravel, and Symfony routes without booting the framework.
+- **Framework Plug-and-Play**: Native bindings for Laravel and Symfony.
+- **Header profile validation**
+- **IP blocking and allowlisting helpers**
+- **Rate limiting** with pluggable backends (In-memory, APCu, Redis, DB)
+- **Dynamic keyword detection**
+- **UUID tamper checks**
+- **Method Validation & Honeypots**: Instantly blocks scanner bots firing GET requests at POST-only endpoints.
+- **Standardized Block Responses**: JSON-formatted 403 and 429 payloads.
+- **Isolation Forest anomaly scoring**
+- **CLI Management Tool** for training, WHOIS lookups, and block management.
 
 ## Requirements
 
 - PHP >= 7.4
 - Composer
 - Optional: ext-redis when using Redis adapters/drivers
+
+## CLI Management Tool
+
+AIWAF-PHP ships with a standalone executable: `bin/aiwaf`. You can run:
+- `php bin/aiwaf train`: Train anomaly models from logs.
+- `php bin/aiwaf whois <ip>`: View WHOIS / Geo details for an IP.
+- `php bin/aiwaf block <ip>`: Add an IP to the global blacklist.
+- `php bin/aiwaf unblock <ip>`: Remove an IP from the blacklist.
 
 ## Package Configuration (Composer)
 
@@ -87,18 +98,18 @@ Config::$knownPaths = ['/app', '/api/v1'];
 
 ### 4. Train from access logs
 
-Set log location and run the trainer:
+Set log location and run the trainer via the CLI:
 
 ```powershell
 $env:AIWAF_ACCESS_LOG = "C:\path\to\access.log"
-php cli/detect_and_train.php
+php bin/aiwaf train
 ```
 
 Linux/macOS:
 
 ```bash
 export AIWAF_ACCESS_LOG=/var/log/nginx/access.log
-php cli/detect_and_train.php
+php bin/aiwaf train
 ```
 
 ### 5. Verify artifacts and telemetry
@@ -166,7 +177,17 @@ The trainer auto-reads these sources from `AIWAF_ACCESS_LOG` and rotated variant
 
 Parser coverage includes IPv4 and IPv6 client addresses.
 
-## Route Awareness (Framework Adapter Hook)
+## Framework Adapters & Integrations
+
+AIWAF-PHP provides plug-and-play integrations for major frameworks under `src/Frameworks/`.
+
+### Laravel
+Simply register `\AIWAF\Frameworks\Laravel\AiwafServiceProvider::class` in your `config/app.php` providers array, and append `\AIWAF\Frameworks\Laravel\AiwafMiddleware::class` to your `$middleware` pipeline in `app/Http/Kernel.php`.
+
+### Symfony
+Enable the bundle `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`. The provided `AiwafSubscriber` will automatically hook into `KernelEvents::REQUEST` at priority 4096 (before routing executes).
+
+### Custom Raw PHP (Route Awareness Hook)
 
 Use a custom path-existence resolver for closer app parity.
 

@@ -85,6 +85,21 @@ class AIWAF
 
         $ipExempt = self::isIpExempt($ip, $runtimeConfig);
 
+        if (!$ipExempt) {
+            $methodDecision = \AIWAF\Core\MethodValidation::evaluateMethodPolicy(
+                $_SERVER['REQUEST_METHOD'] ?? 'GET',
+                $path,
+                false,
+                true,
+                true
+            );
+            if ($methodDecision->action === \AIWAF\Core\MethodDecision::ACTION_BLOCK) {
+                IPBlocker::blockIp($ip);
+                Utils::log("Method Validation Blocked: $ip (" . $methodDecision->reason . ")");
+                \AIWAF\Core\BlockResponses::sendBlockedResponse($methodDecision->message, $methodDecision->statusCode);
+            }
+        }
+
         if ($headerValidationEnabled && self::shouldApplyMiddlewareForPath($path, 'header_validation', $runtimeConfig)) {
             $headerValidationOptions = [
                 'trust_legitimate_bots' => (bool) $runtimeConfig->get('header_validation.trust_legitimate_bots', false),
@@ -108,8 +123,8 @@ class AIWAF
                     if (!$ipExempt) {
                         IPBlocker::blockIp($ip);
                         Utils::log("Suspicious header profile blocked: $ip ($headerIssue)");
-                        http_response_code(403);
-                        exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
                     }
                 }
 
@@ -120,8 +135,8 @@ class AIWAF
         if (!$ipExempt && $ipKeywordBlockEnabled && self::shouldApplyMiddlewareForPath($path, 'ip_keyword_block', $runtimeConfig)) {
             if (IPBlocker::isBlocked($ip)) {
                 Utils::log("Blocked IP tried to access: $ip");
-                http_response_code(403);
-                exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
             }
         }
 
@@ -134,14 +149,14 @@ class AIWAF
 
                 if ($allowCountries !== [] && !in_array($countryCode, $allowCountries, true)) {
                     IPBlocker::blockIp($ip, 'Geo blocked (not in allowlist: ' . $countryCode . ')');
-                    http_response_code(403);
-                    exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
                 }
 
                 if ($blockCountries !== [] && in_array($countryCode, $blockCountries, true)) {
                     IPBlocker::blockIp($ip, 'Geo blocked (blocked country: ' . $countryCode . ')');
-                    http_response_code(403);
-                    exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
                 }
             }
         }
@@ -160,8 +175,8 @@ class AIWAF
                 if (self::shouldBlockAfterAnomalyPrediction($featureVector)) {
                     IPBlocker::blockIp($ip);
                     Utils::log("Anomaly detected and blocked: $ip with score $score");
-                    http_response_code(403);
-                    exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
                 }
 
                 Utils::log("Anomaly score exceeded threshold but runtime guard skipped blocking: $ip with score $score");
@@ -173,32 +188,32 @@ class AIWAF
             $windowSeconds = (int) $runtimeConfig->get('rate_limiting.window_seconds', 60);
             if (RateLimiter::check($ip, $maxRequests, $windowSeconds)) {
                 IPBlocker::blockIp($ip);
-                http_response_code(429);
-                exit;
+
+                \AIWAF\Core\BlockResponses::sendThrottleResponse();
             }
         }
 
         if (!$ipExempt && $ipKeywordBlockEnabled && self::shouldApplyMiddlewareForPath($path, 'ip_keyword_block', $runtimeConfig)) {
             if (DynamicKeywordManager::detect($path) >= Config::$keywordDetectionThreshold) {
                 IPBlocker::blockIp($ip);
-                http_response_code(403);
-                exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
             }
         }
 
         if (!$ipExempt && $uuidTamperEnabled && self::shouldApplyMiddlewareForPath($path, 'uuid_tamper', $runtimeConfig)) {
             if (UUIDTamperProtector::isSuspicious($path)) {
                 IPBlocker::blockIp($ip);
-                http_response_code(403);
-                exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
             }
         }
 
         if (!$ipExempt && $honeypotEnabled && self::shouldApplyMiddlewareForPath($path, 'honeypot', $runtimeConfig)) {
             if (isset($_POST) && HoneypotChecker::hasTriggered($_POST)) {
                 IPBlocker::blockIp($ip);
-                http_response_code(403);
-                exit;
+
+                \AIWAF\Core\BlockResponses::sendBlockedResponse();
             }
         }
     }

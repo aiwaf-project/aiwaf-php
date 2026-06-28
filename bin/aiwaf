@@ -1,0 +1,90 @@
+#!/usr/bin/env php
+<?php
+
+$autoloadPaths = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../../../autoload.php',
+];
+
+$loaded = false;
+foreach ($autoloadPaths as $path) {
+    if (file_exists($path)) {
+        require $path;
+        $loaded = true;
+        break;
+    }
+}
+
+if (!$loaded) {
+    echo "Error: Autoloader not found. Please run 'composer install'.\n";
+    exit(1);
+}
+
+use AIWAF\AIWAF;
+use AIWAF\IPBlocker;
+use AIWAF\Core\GeoIP;
+
+$command = $argv[1] ?? 'help';
+
+switch ($command) {
+    case 'train':
+    case 'detect-and-train':
+        echo "Running AIWAF Anomaly Detection and Training...\n";
+        $waf = new AIWAF();
+        $waf->detectAndTrain(false, true);
+        $telemetry = $waf->getLastTrainingTelemetry();
+        echo "Training complete.\n";
+        echo "Rows parsed: " . ($telemetry['parsed_rows'] ?? 0) . "\n";
+        echo "Anomalous IPs found: " . ($telemetry['anomalous_ips'] ?? 0) . "\n";
+        echo "Blocked IPs: " . ($telemetry['blocked_ips'] ?? 0) . "\n";
+        break;
+
+    case 'whois':
+        $ip = $argv[2] ?? null;
+        if (!$ip) {
+            echo "Usage: bin/aiwaf whois <ip>\n";
+            exit(1);
+        }
+        echo "Performing WHOIS lookup for $ip...\n";
+        $country = GeoIP::lookupCountry($ip);
+        echo "Country: " . ($country ?: 'Unknown') . "\n";
+        // Simple fallback WHOIS via shell for linux/mac if available, or just a note on Windows
+        if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
+            echo "Detailed WHOIS lookup is not natively supported on Windows without third-party tools.\n";
+        } else {
+            passthru(escapeshellcmd("whois $ip"));
+        }
+        break;
+
+    case 'block':
+        $ip = $argv[2] ?? null;
+        if (!$ip) {
+            echo "Usage: bin/aiwaf block <ip>\n";
+            exit(1);
+        }
+        IPBlocker::blockIp($ip, 'Manual block via CLI');
+        echo "IP $ip has been added to the blacklist.\n";
+        break;
+
+    case 'unblock':
+        $ip = $argv[2] ?? null;
+        if (!$ip) {
+            echo "Usage: bin/aiwaf unblock <ip>\n";
+            exit(1);
+        }
+        IPBlocker::unblockIp($ip);
+        echo "IP $ip has been removed from the blacklist.\n";
+        break;
+
+    case 'help':
+    default:
+        echo "AIWAF CLI Management Tool\n";
+        echo "Usage: bin/aiwaf <command> [args]\n\n";
+        echo "Commands:\n";
+        echo "  train                Parse access logs, train the AI model, and block anomalies.\n";
+        echo "  whois <ip>           Lookup country and WHOIS information for an IP.\n";
+        echo "  block <ip>           Manually add an IP to the WAF blacklist.\n";
+        echo "  unblock <ip>         Manually remove an IP from the WAF blacklist.\n";
+        echo "  help                 Show this help message.\n";
+        break;
+}

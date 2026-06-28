@@ -1,6 +1,6 @@
 {
     "name": "aayushgauba/aiwaf",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Adaptive Intelligent Web Application Firewall for PHP",
     "type": "library",
     "license": "MIT",
@@ -11,7 +11,8 @@
       }
     ],
     "require": {
-      "php": ">=7.4"
+      "php": ">=7.4",
+      "nikic/php-parser": "^4.15 || ^5.0"
     },
     "suggest": {
       "ext-redis": "Required only when using AIWAF\\Adapters\\RedisAdapter and Redis rate limit driver"
