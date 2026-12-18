@@ -10,10 +10,10 @@ licensed to its operator.
 
 Earlier terms
 -------------
-Previously distributed MIT copies retain their MIT permissions, and copies
-obtained while this repository was under the Elastic License 2.0 keep those
-terms; this change does not retroactively change them. The same material is
-now offered under Apache-2.0 as well. The previous copyright and MIT text is
+Version 1.2.0 was released under the Elastic License 2.0 and keeps those
+terms, and previously distributed MIT copies retain their MIT permissions;
+this change does not retroactively change them. The same material is offered
+under Apache-2.0 from version 1.2.1. The previous copyright and MIT text is
 preserved in licenses/MIT.txt.
 
 IPinfo Lite database

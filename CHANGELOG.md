@@ -1,13 +1,20 @@
 # Changelog
 
-## 1.2.0 — first tagged release
+## 1.2.1 — Apache 2.0
 
 **License change:** this release is licensed under the Apache License, Version 2.0 (see
-`LICENSE` and `NOTICE`), no longer MIT. Copies already distributed under MIT keep their MIT
-terms. Apache 2.0 allows commercial use, including hosted services; it adds an express patent
-grant, requires keeping the license and notices, and grants no rights to the AIWAF name. For a
-while the repository itself carried the Elastic License 2.0, but no release was published
-under it.
+`LICENSE` and `NOTICE`), instead of the Elastic License 2.0. Apache 2.0 allows commercial use,
+including hosted services; it adds an express patent grant, requires keeping the license and
+notices, and grants no rights to the AIWAF name. 1.2.0 keeps the Elastic License 2.0 it was
+published under, and copies distributed under MIT keep their MIT terms. The code is the same
+as 1.2.0; only the license files and metadata changed.
+
+## 1.2.0 — first tagged release
+
+**License change:** this release is licensed under the Elastic License 2.0 (see `LICENSE` and
+`NOTICE`), no longer MIT. Copies already distributed under MIT keep their MIT terms. The Elastic
+License does not allow providing AIWAF's functionality to third parties as a hosted or managed
+service. 1.2.1 moves to the Apache License 2.0.
 
 Requires PHP 8.3 or later (was documented as 7.4): only PHP branches that still get security
 fixes are supported. PHP 8.0 and 8.1 no longer get them, and 8.2 stops on 31 December 2026.
