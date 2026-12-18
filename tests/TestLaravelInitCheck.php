@@ -456,6 +456,72 @@ PHP;
         }
     }
 
+    public function testADeclaredRouteAfterAValidOneIsStillChecked(): void
+    {
+        $this->assertSame(0, $this->init()[0]);
+        $before = (string) file_get_contents($this->dir . '/paths.json');
+        $previous = getenv('AIWAF_DECLARED_INPUTS_PATH');
+        putenv('AIWAF_DECLARED_INPUTS_PATH=' . $this->dir . '/declared.json');
+        $orders = '"/orders": {"inputs": {"qty": "int"}, "inputs_by_method": {"GET": ["qty"]}}';
+        // Each file is wrong somewhere, and both init and --check stop on it with the existing
+        // policy left byte for byte as it was.
+        $broken = [
+            // A valid route first must not carry the file past a broken one, directly or under "routes".
+            '{' . $orders . ', "/checkout": "typo"}' => 'route "/checkout" is a string, not an object of its inputs',
+            '{"routes": {' . $orders . ', "/checkout": "typo"}}' => 'route "/checkout" is a string, not an object of its inputs',
+            '{' . $orders . ', "checkout": {"inputs": {}}}' => '"checkout" is not a route path (it must start with "/")',
+            // Fields AIWAF doesn't read would declare nothing.
+            '{"/orders": {"qty": "int"}}' => 'route "/orders" has "qty", which isn\'t a field AIWAF reads',
+            '{"/orders": {}}' => 'route "/orders" declares nothing',
+            '{"/orders": {"inputs": {"qty": 1}}}' => 'has input "qty" with a number as its kind',
+            '{"/orders": {"inputs_by_method": {"GET": "qty"}}}' => 'has "inputs_by_method" for GET as a string, not a list of field names',
+            '{"/orders": {"inputs": {"qty": "int"}, "inputs_complete": "yes"}}' => 'has "inputs_complete" as a string, not true or false',
+            // Objects and lists stay apart, and valid JSON of another kind isn't "not valid JSON".
+            '{"/orders": []}' => 'route "/orders" is an empty list, not an object of its inputs',
+            '[]' => 'it is an empty list, not an object mapping route paths to their inputs',
+            '123' => 'it is a number, not an object mapping route paths to their inputs',
+            '{"routes": []}' => 'its "routes" is an empty list, not an object',
+            '{"0": {"inputs": {}}}' => '"0" is not a route path',
+            // A path the app doesn't have (a typo) would be skipped when merging.
+            '{' . $orders . ', "/chekout": {"inputs": {"coupon": "text"}}}' => "Declared inputs name routes the app doesn't have",
+        ];
+        try {
+            foreach ($broken as $json => $message) {
+                $json = (string) $json;
+                file_put_contents($this->dir . '/declared.json', $json);
+                foreach ([[], ['--check' => true]] as $options) {
+                    [$code, $out] = $this->init($options);
+                    $this->assertSame(1, $code, $json . "\n" . $out);
+                    $this->assertStringContainsString($message, $out, $json);
+                    $this->assertSame($before, file_get_contents($this->dir . '/paths.json'), $json);
+                }
+            }
+            $this->assertStringContainsString('/chekout', $out);
+
+            // An intentionally empty map, either way, is fine.
+            foreach (['{}', '{"routes": {}}'] as $json) {
+                file_put_contents($this->dir . '/declared.json', $json);
+                $this->assertSame([[], []], array_slice(\AIWAF\Core\InputSources::load(), 1), $json);
+                $this->assertSame(0, $this->init()[0], $json);
+            }
+
+            // A map of valid routes loads, directly or under "routes", with paths as the manifest
+            // writes them, and its inputs reach the policy.
+            foreach (['{' . str_replace('"/orders"', '"/Orders"', $orders) . '}', '{"routes": {' . $orders . '}}'] as $json) {
+                file_put_contents($this->dir . '/declared.json', $json);
+                [$sources, $errors] = \AIWAF\Core\InputSources::load();
+                $this->assertSame([], $errors, $json);
+                $this->assertSame(['qty' => 'int'], $sources['declared']['/orders']['inputs'], $json);
+                [$code, $out] = $this->init();
+                $this->assertSame(0, $code, $out);
+                $this->assertStringContainsString('"qty"', (string) file_get_contents($this->dir . '/paths.json'));
+                $this->assertSame(0, $this->init(['--check' => true])[0], $json);
+            }
+        } finally {
+            putenv($previous === false ? 'AIWAF_DECLARED_INPUTS_PATH' : 'AIWAF_DECLARED_INPUTS_PATH=' . $previous);
+        }
+    }
+
     public function testSourceErrorsOnlyForConfiguredSources(): void
     {
         $vars = ['AIWAF_OPENAPI_PATH', 'AIWAF_RECORDED_INPUTS_PATH', 'AIWAF_DECLARED_INPUTS_PATH', 'AIWAF_RECORD_INPUTS', 'AIWAF_RESOURCE_DIR'];
@@ -477,7 +543,7 @@ PHP;
                 'recorded' => $this->dir . '/recorded.jsonl',
                 'declared' => $this->dir . '/declared.json',
             ]);
-            $this->assertSame(['AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not declared inputs (JSON mapping route paths to their inputs)'], $errors);
+            $this->assertSame(['AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not valid JSON'], $errors);
             $this->assertSame(['openapi', 'recorded'], array_keys($sources));
 
             // The recorded file is where the recorder writes, so it may not exist yet: a warning.
@@ -549,7 +615,16 @@ PHP;
             exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg((string) realpath(__DIR__ . '/../bin/aiwaf'))
                 . ' init --no-native --source ' . escapeshellarg($this->dir) . ' --output ' . escapeshellarg($this->dir . '/cli.json') . ' 2>&1', $lines, $code);
             $this->assertSame(1, $code, implode("\n", $lines));
-            $this->assertStringContainsString('AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not declared inputs (JSON mapping route paths to their inputs)', implode("\n", $lines));
+            $this->assertStringContainsString('AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not valid JSON', implode("\n", $lines));
+            $this->assertFileDoesNotExist($this->dir . '/cli.json');
+            // So does a declared route the app doesn't have.
+            file_put_contents($this->dir . '/declared.json', '{"/nope": {"inputs": {"a": "text"}}}');
+            $lines = [];
+            exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg((string) realpath(__DIR__ . '/../bin/aiwaf'))
+                . ' init --no-native --source ' . escapeshellarg($this->dir) . ' --output ' . escapeshellarg($this->dir . '/cli.json') . ' 2>&1', $lines, $code);
+            $this->assertSame(1, $code, implode("\n", $lines));
+            $this->assertStringContainsString("Declared inputs name routes the app doesn't have", implode("\n", $lines));
+            $this->assertStringContainsString('/nope', implode("\n", $lines));
             $this->assertFileDoesNotExist($this->dir . '/cli.json');
         } finally {
             foreach ($previous as $var => $value) {

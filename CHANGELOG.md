@@ -61,7 +61,10 @@ packages, which no longer get security fixes), including tests that boot a real 
   building schemas without it. The recorded file is also where the recorder writes, so its
   absence (nothing recorded yet) and lines that aren't JSON (a cut-off write) are warnings; a
   file with no record in it (JSON with a `path` or `route`) is an error, as is a declared-inputs
-  file that maps no route to its inputs. New `InputSources::load()` returns the sources, errors and
+  file with a route that isn't an object of the fields AIWAF merges (`inputs`,
+  `inputs_by_method`, `inputs_types_by_location`, `inputs_nested`, `inputs_complete`), has a
+  field of the wrong type, or names a path the app doesn't have; every route is checked and
+  named. The README documents the format. New `InputSources::load()` returns the sources, errors and
   warnings. Relative source paths, and the recorder's own path, are relative to the project
   root, falling back to the current folder when only it has the file, and outside Laravel a
   relative manifest path is looked up in the project root before the current folder, so a stray

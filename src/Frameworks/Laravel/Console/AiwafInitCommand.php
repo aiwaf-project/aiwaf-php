@@ -71,6 +71,17 @@ class AiwafInitCommand extends Command
             }
         }
         [$manifest, $gaps] = $this->buildPolicy($sources);
+        $unmatched = PathManifest::unmatchedDeclaredRoutes($manifest, $sources);
+        if ($unmatched !== []) {
+            $this->error((bool) $this->option('check')
+                ? 'Declared inputs name routes the app doesn\'t have, so there is no policy to compare ' . $out . ' with:'
+                : 'Declared inputs name routes the app doesn\'t have, so ' . $out . ' was left as it is:');
+            foreach ($unmatched as $path) {
+                $this->line('  ' . $path);
+            }
+            $this->line('Fix the path (as the route list shows it) or remove the route from the declared inputs.');
+            return 1;
+        }
         $errors = PathManifest::validateManifest($manifest);
 
         if ((bool) $this->option('check')) {

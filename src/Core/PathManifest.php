@@ -857,6 +857,24 @@ class PathManifest
     }
 
     /**
+     * Declared routes that match no route in $manifest, which applyAuditReport() would skip, so a
+     * mistyped path would silently declare nothing. Only declared inputs are checked: recorded
+     * traffic and OpenAPI documents may well name routes the app doesn't serve.
+     *
+     * @param array<string, mixed> $manifest
+     * @param array<string, array<string, mixed>> $sources
+     * @return array<int, string>
+     */
+    public static function unmatchedDeclaredRoutes(array $manifest, array $sources): array
+    {
+        $routes = is_array($manifest['routes'] ?? null) ? $manifest['routes'] : [];
+        return array_values(array_filter(
+            array_map('strval', array_keys((array) ($sources['declared'] ?? []))),
+            static fn (string $path): bool => !isset($routes[$path])
+        ));
+    }
+
+    /**
      * Link static audit findings and extracted/external input schemas into a manifest.
      *
      * @param array<string, mixed> $manifest

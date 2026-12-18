@@ -213,6 +213,21 @@ At runtime (`RouteSchemaPolicy` / `AIWAF_ROUTE_SCHEMA_MODE=monitor|enforce|off`)
 - Enable strict parameter whitelisting with `AIWAF_STRICT_INPUTS=true` (paired with `AIWAF_ROUTE_SCHEMA_MODE=enforce`): requests carrying unknown query/form/JSON/multipart field names (or disallowed nested object keys) on complete routes trigger `schema_unexpected_input`.
 - CSRF fields (`_token`, `csrf_token`, `csrfmiddlewaretoken`, `_csrf`, `authenticity_token`) and tracking params (`utm_*`, `fbclid`, `gclid`, `msclkid`, `_`) are permitted automatically; add custom exceptions with `AIWAF_STRICT_INPUTS_ALLOW=trace_id,ref_*` and skip whole prefixes with `AIWAF_STRICT_INPUTS_EXEMPT=/webhooks/,/legacy/*`.
 - **Opt-in live input recording (`AIWAF_RECORD_INPUTS`)**: Set `AIWAF_RECORD_INPUTS=1` (or a `.jsonl` path) during staging or test runs to record observed query and body field types without persisting secrets or raw values to `.aiwaf/observed_inputs.jsonl`. Subsequent `init` runs load `InputSources` (`AIWAF_RECORDED_INPUTS_PATH`, `AIWAF_OPENAPI_PATH`, `AIWAF_DECLARED_INPUTS_PATH`). A relative path is relative to the project root (in Laravel, the app's base path). In Laravel, the recorder reads both settings from `aiwaf.input_sources.record` and `recorded_path`, so with `config:cache` it still records to the file `init` reads.
+- **Declared inputs (`AIWAF_DECLARED_INPUTS_PATH`)**: a JSON file naming the fields a route reads when the audit can't infer them. It maps each route path, as the generated policy writes it, to the fields to merge into that route. Put the map at the top level or under `"routes"`:
+
+  ```json
+  {
+    "routes": {
+      "/orders": {
+        "inputs": {"qty": "int", "coupon": "text"},
+        "inputs_by_method": {"POST": ["qty", "coupon"]},
+        "inputs_complete": true
+      }
+    }
+  }
+  ```
+
+  A route may set `inputs` (field name to type), `inputs_by_method` (method to field names), `inputs_types_by_location`, `inputs_nested` and `inputs_complete` (true or false). `init` and `--check` stop, leaving the policy as it is, if any route has another field, no field, a value of the wrong type, or a path the app doesn't have, and they name that route. An empty map (`{}` or `{"routes": {}}`) is fine.
 
 ## WebSocket Guard & Server Adapters
 

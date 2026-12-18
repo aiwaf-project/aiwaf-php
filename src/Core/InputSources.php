@@ -104,10 +104,10 @@ final class InputSources
                     continue;
                 }
             } else {
-                $data = self::parseDeclaredInputs($raw);
+                $data = self::parseDeclaredInputs($raw, $problem);
                 if ($data === null) {
                     if ($configured) {
-                        $errors[] = $label . 'it is not declared inputs (JSON mapping route paths to their inputs)';
+                        $errors[] = $label . $problem;
                     }
                     continue;
                 }
@@ -322,25 +322,144 @@ final class InputSources
     }
 
     /**
-     * @return array<string, mixed>|null null when $raw isn't JSON mapping route paths ("/...") to
-     *   their inputs (directly or under "routes"), so a file of another kind isn't taken as empty
+     * The fields a declared route may set: the ones PathManifest::applyAuditReport() merges.
      */
-    private static function parseDeclaredInputs(string $raw): ?array
+    public const DECLARED_FIELDS = ['inputs', 'inputs_by_method', 'inputs_types_by_location', 'inputs_nested', 'inputs_complete'];
+
+    /**
+     * Declared inputs: a JSON object mapping each route path ("/...") to an object of the fields
+     * in DECLARED_FIELDS, directly or under "routes", for example
+     * {"/orders": {"inputs": {"qty": "int"}, "inputs_by_method": {"POST": ["qty"]}}}. An empty
+     * map is fine. Every route is checked, so one good route can't carry a file with a mistake in
+     * another, and a route that would add nothing (no known field) is a mistake too. Paths are
+     * normalized as the manifest's are.
+     *
+     * @param string|null $problem set to what is wrong when the result is null
+     * @return array<string, mixed>|null null when $raw isn't declared inputs
+     */
+    private static function parseDeclaredInputs(string $raw, ?string &$problem = null): ?array
     {
-        $data = json_decode($raw, true);
-        if (!is_array($data)) {
+        $problem = null;
+        // Decoded as objects first: as arrays, {} and [] (or {"0": ...} and a list) look the same.
+        $data = json_decode($raw);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            $problem = 'it is not valid JSON';
             return null;
         }
-        $routes = array_key_exists('routes', $data) ? $data['routes'] : $data;
-        if (!is_array($routes)) {
+        if (!$data instanceof \stdClass) {
+            $problem = 'it is ' . self::jsonKind($data) . ', not an object mapping route paths to their inputs';
             return null;
         }
-        foreach ($routes as $path => $inputs) {
-            if (is_string($path) && strpos($path, '/') === 0 && is_array($inputs)) {
-                return $routes;
+        $wrapped = property_exists($data, 'routes');
+        $routes = $wrapped ? $data->routes : $data;
+        if (!$routes instanceof \stdClass) {
+            $problem = 'its "routes" is ' . self::jsonKind($routes) . ', not an object mapping route paths to their inputs';
+            return null;
+        }
+        $bad = [];
+        $result = [];
+        foreach (get_object_vars($routes) as $path => $route) {
+            $path = (string) $path;
+            if (strpos($path, '/') !== 0) {
+                $bad[] = '"' . $path . '" is not a route path (it must start with "/")';
+                continue;
+            }
+            if (!$route instanceof \stdClass) {
+                $bad[] = 'route "' . $path . '" is ' . self::jsonKind($route) . ', not an object of its inputs';
+                continue;
+            }
+            $fields = get_object_vars($route);
+            if ($fields === []) {
+                $bad[] = 'route "' . $path . '" declares nothing (set ' . implode(', ', self::DECLARED_FIELDS) . ')';
+                continue;
+            }
+            $unknown = array_diff(array_map('strval', array_keys($fields)), self::DECLARED_FIELDS);
+            if ($unknown !== []) {
+                $bad[] = 'route "' . $path . '" has ' . implode(', ', array_map(static fn ($f) => '"' . $f . '"', $unknown))
+                    . ', which ' . (count($unknown) === 1 ? "isn't a field" : "aren't fields") . ' AIWAF reads (' . implode(', ', self::DECLARED_FIELDS) . ')';
+                continue;
+            }
+            $wrong = self::declaredFieldProblem($fields);
+            if ($wrong !== null) {
+                $bad[] = 'route "' . $path . '" ' . $wrong;
+                continue;
+            }
+            $result[Exemptions::normalizePath($path, null)] = json_decode((string) json_encode($route), true);
+        }
+        if ($bad !== []) {
+            $shown = array_slice($bad, 0, 5);
+            if (count($bad) > 5) {
+                $shown[] = 'and ' . (count($bad) - 5) . ' more';
+            }
+            $problem = implode('; ', $shown);
+            return null;
+        }
+        return $result;
+    }
+
+    /**
+     * What is wrong with a declared route's fields, or null.
+     *
+     * @param array<string, mixed> $fields
+     */
+    private static function declaredFieldProblem(array $fields): ?string
+    {
+        foreach ($fields as $field => $value) {
+            switch ($field) {
+                case 'inputs':
+                    // field name => its kind, such as "text" or "int"
+                    if (!$value instanceof \stdClass) {
+                        return 'has "inputs" as ' . self::jsonKind($value) . ', not an object of field names and their kinds';
+                    }
+                    foreach (get_object_vars($value) as $name => $kind) {
+                        if (!is_string($kind)) {
+                            return 'has input "' . $name . '" with ' . self::jsonKind($kind) . ' as its kind, not a string such as "text"';
+                        }
+                    }
+                    break;
+                case 'inputs_by_method':
+                    // method => list of field names
+                    if (!$value instanceof \stdClass) {
+                        return 'has "inputs_by_method" as ' . self::jsonKind($value) . ', not an object of methods and their field names';
+                    }
+                    foreach (get_object_vars($value) as $method => $names) {
+                        if (!is_array($names) || array_filter($names, 'is_string') !== $names) {
+                            return 'has "inputs_by_method" for ' . $method . ' as ' . self::jsonKind($names) . ', not a list of field names';
+                        }
+                    }
+                    break;
+                case 'inputs_types_by_location':
+                case 'inputs_nested':
+                    if (!$value instanceof \stdClass) {
+                        return 'has "' . $field . '" as ' . self::jsonKind($value) . ', not an object';
+                    }
+                    break;
+                case 'inputs_complete':
+                    if (!is_bool($value)) {
+                        return 'has "inputs_complete" as ' . self::jsonKind($value) . ', not true or false';
+                    }
+                    break;
             }
         }
-        return $routes === [] ? [] : null;
+        return null;
+    }
+
+    /** What a decoded JSON value is, for messages. */
+    private static function jsonKind($value): string
+    {
+        if ($value instanceof \stdClass) {
+            return 'an object';
+        }
+        if (is_array($value)) {
+            return $value === [] ? 'an empty list' : 'a list';
+        }
+        if (is_string($value)) {
+            return 'a string';
+        }
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+        return $value === null ? 'null' : 'a number';
     }
 
     private static function schemaToInputType(array $schema, array $allSchemas): string
