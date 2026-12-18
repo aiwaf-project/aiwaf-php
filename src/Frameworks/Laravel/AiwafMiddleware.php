@@ -33,7 +33,7 @@ class AiwafMiddleware
             // several actions (other methods, other domains) share the path.
             $routeOptions['matched_route'] = [
                 'domain' => method_exists($route, 'getDomain') ? $route->getDomain() : null,
-                'view' => self::shortView(method_exists($route, 'getActionName') ? (string) $route->getActionName() : ''),
+                'view' => self::actionView(method_exists($route, 'getActionName') ? (string) $route->getActionName() : ''),
             ];
         }
 
@@ -49,14 +49,13 @@ class AiwafMiddleware
         return $response;
     }
 
-    /** "App\\Http\\Controllers\\OrderController@store" as "OrderController::store", as the manifest names it. */
-    private static function shortView(string $actionName): string
+    /** "App\\Http\\Controllers\\OrderController@store" as "App\\Http\\Controllers\\OrderController::store", as the manifest names it. */
+    private static function actionView(string $actionName): string
     {
         if ($actionName === '' || $actionName === 'Closure') {
             return '';
         }
         [$class, $method] = array_pad(explode('@', $actionName, 2), 2, '__invoke');
-        $parts = explode('\\', $class);
-        return end($parts) . '::' . $method;
+        return ltrim($class, '\\') . '::' . $method;
     }
 }

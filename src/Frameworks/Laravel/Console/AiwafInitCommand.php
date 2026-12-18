@@ -69,7 +69,7 @@ class AiwafInitCommand extends Command
             $uri = '/' . ltrim((string) $route->uri(), '/');
             $methods = array_values(array_map('strtoupper', array_map('strval', (array) $route->methods())));
             $actionName = method_exists($route, 'getActionName') ? (string) $route->getActionName() : '';
-            $view = $actionName === 'Closure' ? '' : self::shortView($actionName);
+            $view = $actionName === 'Closure' ? '' : self::actionView($actionName);
             $host = method_exists($route, 'getDomain') ? (string) $route->getDomain() : '';
             [$norm, $entry] = PathManifest::buildRouteEntry($uri, $methods, $view);
             if (!isset($routes[$norm])) {
@@ -89,14 +89,13 @@ class AiwafInitCommand extends Command
         return $routes;
     }
 
-    /** "App\Http\Controllers\OrderController@store" as "OrderController::store", as the route files give it. */
-    private static function shortView(string $actionName): string
+    /** "App\Http\Controllers\OrderController@store" as "App\Http\Controllers\OrderController::store", the qualified action the manifest records. */
+    private static function actionView(string $actionName): string
     {
         if ($actionName === '') {
             return '';
         }
         [$class, $method] = array_pad(explode('@', $actionName, 2), 2, '__invoke');
-        $parts = explode('\\', $class);
-        return end($parts) . '::' . $method;
+        return ltrim($class, '\\') . '::' . $method;
     }
 }

@@ -154,7 +154,7 @@ class TestLaravelRouteInventory extends TestCase
         ksort($routes);
         $this->assertSame(['/', '/api/orders'], array_keys($routes));
         $this->assertSame(['POST'], $routes['/api/orders']['methods']);
-        $this->assertSame('OrderController::store', $routes['/api/orders']['view']);
+        $this->assertSame('App\\Http\\Controllers\\OrderController::store', $routes['/api/orders']['view']);
         $this->assertSame('', $routes['/']['view']);
     }
 

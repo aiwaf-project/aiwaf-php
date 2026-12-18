@@ -292,10 +292,15 @@ final class InjectionAnalysis
                 $scope['attr_groups'] ?? []
             );
             $res = $analyzer->run();
+            // The fully qualified action (App\Http\Controllers\Shop\OrderController::store)
+            // identifies it; 'function' keeps the short name for display.
+            $qualified = (string) ($scope['qualified'] ?? '');
             foreach ($res['findings'] as $f) {
+                $f['qualified'] = $qualified;
                 $findings[] = $f;
             }
             if ($res['inputs'] !== null) {
+                $res['inputs']['qualified'] = $qualified;
                 $inputs[] = $res['inputs'];
             }
         }
@@ -312,19 +317,20 @@ final class InjectionAnalysis
         $scopes = [];
         $topStmts = [];
 
-        $walk = static function (array $nodes, string $classPrefix, ?string $fqcn) use (&$walk, &$scopes, &$topStmts, $project, $file): void {
+        $walk = static function (array $nodes, string $classPrefix, ?string $fqcn, string $namespace = '', string $qualifiedClass = '') use (&$walk, &$scopes, &$topStmts, $project, $file): void {
             foreach ($nodes as $node) {
                 if ($node instanceof Node\Stmt\Namespace_) {
-                    $walk($node->stmts ?? [], $classPrefix, $fqcn);
+                    $walk($node->stmts ?? [], $classPrefix, $fqcn, $node->name !== null ? $node->name->toString() : '');
                 } elseif ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_) {
                     $clsName = $node->name ? $node->name->toString() : '<anonymous>';
                     $resolvedFqcn = ($node instanceof Node\Stmt\Class_ && $project !== null && $file !== '' && $node->name)
                         ? $project->resolveClassName($node->name->toString(), $file)
                         : $clsName;
-                    $walk($node->stmts, $clsName, $resolvedFqcn);
+                    $walk($node->stmts, $clsName, $resolvedFqcn, $namespace, ($namespace !== '' ? $namespace . '\\' : '') . $clsName);
                 } elseif ($node instanceof Node\Stmt\ClassMethod) {
                     $scopes[] = [
                         'name' => ($classPrefix !== '' ? $classPrefix . '::' : '') . $node->name->toString(),
+                        'qualified' => ($qualifiedClass !== '' ? $qualifiedClass . '::' : '') . $node->name->toString(),
                         'class' => $fqcn,
                         'params' => $node->params,
                         'stmts' => $node->stmts ?? [],
@@ -333,6 +339,7 @@ final class InjectionAnalysis
                 } elseif ($node instanceof Node\Stmt\Function_) {
                     $scopes[] = [
                         'name' => $node->name->toString(),
+                        'qualified' => ($namespace !== '' ? $namespace . '\\' : '') . $node->name->toString(),
                         'class' => null,
                         'params' => $node->params,
                         'stmts' => $node->stmts,
@@ -558,7 +565,7 @@ final class ScopeAnalyzer
                 'has_inputs' => $hasInputs,
                 'inputs' => $this->inputTypes,
                 'inputs_complete' => $this->incomplete === [],
-                'inputs_incomplete' => $this->incomplete,
+                'inputs_incomplete' => array_values(array_unique($this->incomplete, SORT_REGULAR)),
                 'inputs_types_by_location' => $this->locationTypes,
                 'inputs_nested' => $this->nestedKeys,
                 'inferred_methods' => $inferredMethods,
@@ -583,6 +590,7 @@ final class ScopeAnalyzer
             } elseif ($stmt instanceof Node\Stmt\Echo_) {
                 foreach ($stmt->exprs as $expr) {
                     $this->recordIfTainted('xss', 'echo', $expr, $stmt->getStartLine());
+                    $this->collectReads($expr);
                 }
             } elseif ($stmt instanceof Node\Stmt\Return_ && $stmt->expr !== null) {
                 if ($this->summaryMode) {
@@ -610,6 +618,22 @@ final class ScopeAnalyzer
                 $this->inspectExpr($stmt->expr);
                 $this->walkStatements($stmt->stmts);
             } elseif ($stmt instanceof Node\Stmt\For_) {
+                foreach (array_merge($stmt->init, $stmt->cond, $stmt->loop) as $expr) {
+                    $this->inspectExpr($expr);
+                }
+                $this->walkStatements($stmt->stmts);
+            } elseif ($stmt instanceof Node\Stmt\Do_) {
+                $this->walkStatements($stmt->stmts);
+                $this->inspectExpr($stmt->cond);
+            } elseif ($stmt instanceof Node\Stmt\Switch_) {
+                $this->inspectExpr($stmt->cond);
+                foreach ($stmt->cases as $case) {
+                    if ($case->cond !== null) {
+                        $this->inspectExpr($case->cond);
+                    }
+                    $this->walkStatements($case->stmts);
+                }
+            } elseif ($stmt instanceof Node\Stmt\Block) {
                 $this->walkStatements($stmt->stmts);
             } elseif ($stmt instanceof Node\Stmt\While_) {
                 $this->inspectExpr($stmt->cond);
@@ -622,6 +646,9 @@ final class ScopeAnalyzer
                 if ($stmt->finally !== null) {
                     $this->walkStatements($stmt->finally->stmts);
                 }
+            } elseif (!$stmt instanceof Node\FunctionLike && !$stmt instanceof Node\Stmt\ClassLike) {
+                // Any other statement (unset, static, global, ...) may still read inputs.
+                $this->collectReads($stmt);
             }
         }
     }
@@ -670,24 +697,108 @@ final class ScopeAnalyzer
             $this->inspectStaticCall($expr);
         }
 
-        // Also record any direct input accesses inside sub-expressions (if not already handled by Assign).
-        if (!$expr instanceof Node\Expr\Assign) {
-            $this->exprTaint($expr);
+        // Record every input read in the expression, however deeply it is nested (call
+        // arguments, array values, match arms), so `$f = $request->query('f'); f($f)` and
+        // `f($request->query('f'))` give the same schema.
+        $this->collectReads($expr);
+        // Sink calls at any depth: DB::select() inside an array or another call's arguments.
+        $this->inspectNestedCalls($expr);
+    }
+
+    private function inspectNestedCalls(Node $node): void
+    {
+        foreach ($node->getSubNodeNames() as $name) {
+            $sub = $node->$name;
+            foreach (is_array($sub) ? $sub : [$sub] as $item) {
+                if (!$item instanceof Node || $item instanceof Node\Stmt\Function_ || $item instanceof Node\Stmt\ClassLike) {
+                    continue;
+                }
+                if ($item instanceof Node\Expr) {
+                    $this->inspectSubExprCalls($item);
+                }
+                $this->inspectNestedCalls($item);
+            }
         }
-        foreach ($expr->getSubNodeNames() as $subName) {
-            $sub = $expr->$subName;
-            if ($sub instanceof Node\Expr) {
-                $this->inspectSubExprCalls($sub);
+    }
+
+    /**
+     * Find the input reads anywhere inside $node and record them through exprTaint(). A read is
+     * handed to exprTaint() whole, with any cast or intval() around it, so its type is kept; its
+     * other parts (an array key expression, a default value) are searched in turn. Nested
+     * functions and classes are separate scopes; closures and arrow functions are not.
+     */
+    private function collectReads(Node $node): void
+    {
+        if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassLike) {
+            return;
+        }
+        if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignOp || $node instanceof Node\Expr\AssignRef) {
+            // The target is written, not read: only its key expressions ($a[$request->input('k')]) are.
+            for ($target = $node->var; $target instanceof Node\Expr\ArrayDimFetch; $target = $target->var) {
+                if ($target->dim !== null) {
+                    $this->collectReads($target->dim);
+                }
+            }
+            $this->collectReads($node->expr);
+            return;
+        }
+        if ($node instanceof Node\Expr && $this->isInputRead($node)) {
+            $this->exprTaint($node);
+            if ($node instanceof Node\Expr\ArrayDimFetch) {
+                // exprTaint() already read the base ($_GET in $_GET['q']); only the keys of an
+                // inner fetch ($a[$k]['x']) are left to search.
+                if (!$node->var instanceof Node\Expr\Variable) {
+                    $this->collectReads($node->var);
+                }
+                if ($node->dim !== null) {
+                    $this->collectReads($node->dim);
+                }
+            } elseif ($node instanceof Node\Expr\MethodCall) {
+                // A computed key or a default value may read inputs of its own.
+                foreach ($node->getArgs() as $arg) {
+                    $this->collectReads($arg->value);
+                }
+            }
+            return;
+        }
+        foreach ($node->getSubNodeNames() as $name) {
+            $sub = $node->$name;
+            if ($sub instanceof Node) {
+                $this->collectReads($sub);
             } elseif (is_array($sub)) {
                 foreach ($sub as $item) {
-                    if ($item instanceof Node\Arg) {
-                        $this->inspectSubExprCalls($item->value);
-                    } elseif ($item instanceof Node\Expr) {
-                        $this->inspectSubExprCalls($item);
+                    if ($item instanceof Node) {
+                        $this->collectReads($item);
                     }
                 }
             }
         }
+    }
+
+    /** An expression exprTaint() records as an input read (with its type), rather than passes through. */
+    private function isInputRead(Node\Expr $expr): bool
+    {
+        if ($expr instanceof Node\Expr\Cast\Int_ || $expr instanceof Node\Expr\Cast\Double || $expr instanceof Node\Expr\Cast\Bool_) {
+            return true;
+        }
+        if ($expr instanceof Node\Expr\FuncCall && $expr->name instanceof Node\Name
+            && in_array(strtolower($expr->name->toString()), ['intval', 'floatval', 'boolval', 'file_get_contents'], true)) {
+            return true;
+        }
+        if ($expr instanceof Node\Expr\Variable) {
+            return is_string($expr->name) && in_array($expr->name, ['_GET', '_POST', '_REQUEST', '_COOKIE'], true);
+        }
+        if ($expr instanceof Node\Expr\ArrayDimFetch) {
+            return true;
+        }
+        if ($expr instanceof Node\Expr\PropertyFetch) {
+            return $this->isRequestObject($expr->var);
+        }
+        if ($expr instanceof Node\Expr\MethodCall && $expr->name instanceof Node\Identifier) {
+            return $this->isRequestObject($expr->var)
+                || ($expr->var instanceof Node\Expr\PropertyFetch && $this->isRequestObject($expr->var->var));
+        }
+        return false;
     }
 
     private function inspectSubExprCalls(Node\Expr $expr): void
@@ -857,6 +968,15 @@ final class ScopeAnalyzer
                     return ['source' => '$' . $arr, 'safe_for' => []];
                 }
             }
+            // Laravel's $request['age'] reads the input like $request->input('age').
+            if ($this->isRequestObject($expr->var)) {
+                if ($expr->dim instanceof Node\Scalar\String_) {
+                    $this->recordInputRead($expr->dim->value, 'text', null);
+                    return ['source' => "\$request['" . $expr->dim->value . "']", 'safe_for' => []];
+                }
+                $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request[]'];
+                return ['source' => '$request', 'safe_for' => []];
+            }
             // Nested array access like $_POST['user']['role'] or $data['user']['role']
             $base = $this->exprTaint($expr->var);
             if ($base !== null) {
@@ -870,10 +990,54 @@ final class ScopeAnalyzer
             return null;
         }
 
+        // Laravel's $request->email reads the input 'email'; query, request, headers and the
+        // other Symfony bags are objects, read through their methods.
+        if ($expr instanceof Node\Expr\PropertyFetch && $this->isRequestObject($expr->var)) {
+            if (!$expr->name instanceof Node\Identifier) {
+                $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request->{}'];
+                return ['source' => '$request', 'safe_for' => []];
+            }
+            $name = $expr->name->toString();
+            if (in_array(strtolower($name), ['query', 'request', 'attributes', 'cookies', 'files', 'server', 'headers'], true)) {
+                return null;
+            }
+            $this->recordInputRead($name, 'text', null);
+            return ['source' => "\$request['" . $name . "']", 'safe_for' => []];
+        }
+
         // $request->input('q'), $request->query('q'), $request->post('q'), $request->get('q')
         if ($expr instanceof Node\Expr\MethodCall && $expr->name instanceof Node\Identifier) {
             $method = strtolower($expr->name->toString());
             $args = $expr->getArgs();
+            if ($this->isRequestObject($expr->var) && in_array($method, ['all', 'collect', 'json', 'except', 'keys', 'only'], true)) {
+                if ($method === 'only' && $args !== [] && $this->recordKeyList($args)) {
+                    return ['source' => '$request->only()', 'safe_for' => []];
+                }
+                // json('key') and collect('key') read one input, like input('key').
+                if (($method === 'json' || $method === 'collect') && isset($args[0]) && $args[0]->value instanceof Node\Scalar\String_) {
+                    $key = $args[0]->value->value;
+                    $this->recordInputRead(explode('.', $key)[0], 'text', null);
+                    return ['source' => '$request->' . $method . "['" . $key . "']", 'safe_for' => []];
+                }
+                // The request's inputs as a whole: which ones the action uses isn't known.
+                $this->incomplete[] = ['code' => 'container_whole', 'detail' => '$request->' . $method . '()'];
+                return ['source' => '$request->' . $method . '()', 'safe_for' => []];
+            }
+            if ($this->isRequestObject($expr->var) && in_array($method, ['has', 'filled', 'missing', 'exists', 'boolean', 'date'], true)
+                && isset($args[0]) && $args[0]->value instanceof Node\Expr\Array_) {
+                if (!$this->recordKeyList($args)) {
+                    $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request->' . $method];
+                }
+                return null;
+            }
+            if ($this->isRequestObject($expr->var) && in_array($method, ['has', 'filled', 'missing', 'exists', 'date'], true) && isset($args[0])) {
+                if ($args[0]->value instanceof Node\Scalar\String_) {
+                    $this->recordInputRead($args[0]->value->value, 'text', null);
+                } else {
+                    $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request->' . $method];
+                }
+                return null;
+            }
             if ($this->isRequestObject($expr->var) && in_array($method, ['input', 'query', 'post', 'get', 'integer', 'float', 'boolean', 'string', 'header', 'cookie', 'getcontent'], true)) {
                 if ($method === 'getcontent') {
                     $this->incomplete[] = ['code' => 'raw_body', 'detail' => 'getContent'];
@@ -885,11 +1049,14 @@ final class ScopeAnalyzer
                 if ($args[0]->value instanceof Node\Scalar\String_) {
                     $key = $args[0]->value->value;
                     $kind = $method === 'integer' ? 'int' : ($method === 'float' ? 'float' : ($method === 'boolean' ? 'bool' : 'text'));
+                    // A cast such as (int) $request->input('n') doesn't type the input: the app
+                    // accepts any value and converts it. Only integer(), float() and boolean() do.
+                    $readKind = $kind;
                     $loc = $method === 'query' ? 'query' : ($method === 'post' ? 'body' : null);
                     if ($method !== 'header' && $method !== 'cookie') {
-                        $effectiveKind = ($kind === 'text' && isset($this->formRequestFields[$key]))
+                        $effectiveKind = ($readKind === 'text' && isset($this->formRequestFields[$key]))
                             ? $this->formRequestFields[$key]
-                            : $kind;
+                            : $readKind;
                         $this->recordInputRead($key, $effectiveKind, $loc);
                         if (in_array($effectiveKind, ['int', 'float', 'bool'], true)) {
                             return null;
@@ -1132,6 +1299,28 @@ final class ScopeAnalyzer
                 $this->mergeInput($field, $kind);
             }
         }
+    }
+
+    /**
+     * Record the keys of $request->only(['a', 'b']) or ->only('a', 'b'). False when any key isn't
+     * a literal, so the caller can mark the schema incomplete.
+     *
+     * @param array<int, Node\Arg> $args
+     */
+    private function recordKeyList(array $args): bool
+    {
+        $values = $args[0]->value instanceof Node\Expr\Array_
+            ? array_map(static function ($item) { return $item === null ? null : $item->value; }, $args[0]->value->items)
+            : array_map(static function (Node\Arg $arg) { return $arg->value; }, $args);
+        foreach ($values as $value) {
+            if (!$value instanceof Node\Scalar\String_) {
+                return false;
+            }
+        }
+        foreach ($values as $value) {
+            $this->recordInputRead($value->value, 'text', null);
+        }
+        return true;
     }
 
     private function recordInputRead(string $name, string $kind, ?string $location): void

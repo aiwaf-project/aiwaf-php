@@ -97,6 +97,7 @@ final class InputSchema
                 continue;
             }
             $prefix = basename($file) === 'api.php' ? '/api' : '';
+            $imports = self::importsOf($code);
             if (preg_match_all(
                 '/Route::(get|post|put|patch|delete|options|any)\s*\(\s*[\'"]([^\'"]+)[\'"]\s*,\s*([^;]+)\)/i',
                 $code,
@@ -108,13 +109,41 @@ final class InputSchema
                     $methods = $method === 'ANY' ? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] : [$method];
                     $rawPath = $prefix . '/' . ltrim($m[2], '/');
                     $target = trim($m[3]);
-                    $view = self::extractTargetView($target);
+                    $view = self::extractTargetView($target, $imports);
                     [$norm, $entry] = PathManifest::buildRouteEntry($rawPath, $methods, $view);
                     self::mergeRouteEntry($routes, $norm, $entry);
                 }
             }
         }
         return $routes;
+    }
+
+    /**
+     * The class imports of a file read without a parser: lowercased alias => qualified name.
+     *
+     * @return array<string, string>
+     */
+    private static function importsOf(string $code): array
+    {
+        $imports = [];
+        if (preg_match_all('/^\s*use\s+\\\\?([A-Za-z0-9_\\\\]+)(?:\s+as\s+([A-Za-z0-9_]+))?\s*;/m', $code, $uses, PREG_SET_ORDER) > 0) {
+            foreach ($uses as $use) {
+                $parts = explode('\\', $use[1]);
+                $imports[strtolower(($use[2] ?? '') !== '' ? $use[2] : end($parts))] = $use[1];
+            }
+        }
+        // Group imports: use App\Http\Controllers\{OrderController, Admin\UserController as Users};
+        if (preg_match_all('/^\s*use\s+\\\\?([A-Za-z0-9_\\\\]+)\\\\\{([^}]*)\}\s*;/m', $code, $groups, PREG_SET_ORDER) > 0) {
+            foreach ($groups as $group) {
+                foreach (explode(',', $group[2]) as $member) {
+                    if (preg_match('/^\s*([A-Za-z0-9_\\\\]+)(?:\s+as\s+([A-Za-z0-9_]+))?\s*$/', $member, $mm) === 1) {
+                        $parts = explode('\\', $mm[1]);
+                        $imports[strtolower(($mm[2] ?? '') !== '' ? $mm[2] : end($parts))] = $group[1] . '\\' . $mm[1];
+                    }
+                }
+            }
+        }
+        return $imports;
     }
 
     /**
@@ -138,6 +167,10 @@ final class InputSchema
             $className = '';
             if (preg_match('/\bclass\s+([A-Za-z0-9_]+)/', $code, $cm) === 1) {
                 $className = $cm[1];
+                // Qualified, as the audit names the action: App\Controller\OrderController.
+                if (preg_match('/^\s*namespace\s+([A-Za-z0-9_\\\\]+)\s*;/m', $code, $nm) === 1) {
+                    $className = $nm[1] . '\\' . $className;
+                }
             }
             if (preg_match_all(
                 '/#\[Route\(\s*[\'"]([^\'"]+)[\'"]([^\)]*)\)\]\s*(?:public\s+)?function\s+([A-Za-z0-9_]+)/s',
@@ -188,13 +221,22 @@ final class InputSchema
         return $routes;
     }
 
-    private static function extractTargetView(string $target): string
+    /** @param array<string, string> $imports */
+    private static function extractTargetView(string $target, array $imports = []): string
     {
-        if (preg_match('/([A-Za-z0-9_\\\\]+)::class\s*,\s*[\'"]([A-Za-z0-9_]+)[\'"]/', $target, $m) === 1) {
-            $parts = explode('\\', $m[1]);
-            return end($parts) . '::' . $m[2];
+        if (preg_match('/(\\\\?[A-Za-z0-9_\\\\]+)::class\s*,\s*[\'"]([A-Za-z0-9_]+)[\'"]/', $target, $m) === 1) {
+            $class = $m[1];
+            if ($class[0] !== '\\') {
+                // Resolve an imported name or alias, as PHP does: by its first segment.
+                $parts = explode('\\', $class);
+                $first = strtolower(array_shift($parts));
+                if (isset($imports[$first])) {
+                    $class = implode('\\', array_merge([$imports[$first]], $parts));
+                }
+            }
+            return ltrim($class, '\\') . '::' . $m[2];
         }
-        if (preg_match('/[\'"]([A-Za-z0-9_\\\\]+@[A-Za-z0-9_]+)[\'"]/', $target, $m) === 1) {
+        if (preg_match('/[\'"]\\\\?([A-Za-z0-9_\\\\]+@[A-Za-z0-9_]+)[\'"]/', $target, $m) === 1) {
             return str_replace('@', '::', $m[1]);
         }
         return '';
@@ -239,28 +281,43 @@ final class InputSchema
      */
     public static function enrichRoutesWithAst(array $routes, array $astReport): array
     {
-        $byView = [];
+        $byShort = [];
+        $byQualified = [];
         foreach ((array) ($astReport['inputs'] ?? []) as $item) {
             if (!is_array($item)) {
                 continue;
             }
-            $fn = (string) ($item['function'] ?? '');
+            $fn = strtolower((string) ($item['function'] ?? ''));
             if ($fn !== '') {
-                $byView[strtolower($fn)] = $item;
+                $byShort[$fn][] = $item;
+            }
+            $qualified = strtolower(ltrim((string) ($item['qualified'] ?? ''), '\\'));
+            if ($qualified !== '') {
+                $byQualified[$qualified] = $item;
             }
         }
 
-        $schemaFor = static function (string $view) use ($byView): ?array {
-            $view = strtolower($view);
+        $schemaFor = static function (string $view) use ($byShort, $byQualified): ?array {
+            $view = strtolower(ltrim($view, '\\'));
             if ($view === '') {
                 return null;
             }
-            $schema = $byView[$view] ?? null;
-            if ($schema === null) {
-                $shortView = strpos($view, '\\') !== false ? substr($view, strrpos($view, '\\') + 1) : $view;
-                $schema = $byView[$shortView] ?? null;
+            if (strpos($view, '\\') !== false && $byQualified !== []) {
+                // A qualified action is matched by its qualified name only: a short-name match
+                // could be another controller with the same name in another namespace.
+                if (isset($byQualified[$view])) {
+                    return $byQualified[$view];
+                }
+                // A view relative to a route namespace (Admin\OrderController::store under
+                // RouteServiceProvider's $namespace): the one audited action it ends.
+                $ends = array_values(array_filter(array_keys($byQualified), static function (string $q) use ($view): bool {
+                    return substr($q, -strlen($view) - 1) === '\\' . $view;
+                }));
+                return count($ends) === 1 ? $byQualified[$ends[0]] : null;
             }
-            return $schema;
+            $short = PathManifest::shortView($view);
+            // A short name shared by several audited actions can't say whose schema this is.
+            return count($byShort[$short] ?? []) === 1 ? $byShort[$short][0] : null;
         };
 
         foreach ($routes as $path => &$entry) {

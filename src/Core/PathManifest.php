@@ -80,6 +80,36 @@ class PathManifest
         return $view !== '' && ($view === $fn || $view === basename($file) || strpos($fn, $view) !== false);
     }
 
+    /**
+     * Whether an audited function (an audit report's inputs or findings entry) is the route
+     * action $view. A qualified view (App\Http\Controllers\Shop\OrderController::store) is
+     * compared with the entry's qualified name, so two controllers with the same short name, or
+     * one imported under an alias, stay apart. Short views (from plain-PHP scans and older
+     * manifests) fall back to the short name.
+     */
+    public static function sameAction(string $view, array $entry): bool
+    {
+        $view = ltrim($view, '\\');
+        $qualified = ltrim((string) ($entry['qualified'] ?? ''), '\\');
+        if (strpos($view, '\\') !== false) {
+            if ($qualified !== '') {
+                // Equal, or a view relative to a route namespace that the qualified name ends with.
+                return strcasecmp($view, $qualified) === 0
+                    || strcasecmp('\\' . $view, substr($qualified, -strlen($view) - 1)) === 0;
+            }
+            $view = substr($view, strrpos($view, '\\') + 1);
+        }
+        return self::viewMatches($view, (string) ($entry['function'] ?? ''), (string) ($entry['file'] ?? ''));
+    }
+
+    /** The class's short name and the method, for display: OrderController::store. */
+    public static function shortView(string $view): string
+    {
+        [$class, $method] = array_pad(explode('::', $view, 2), 2, null);
+        $parts = explode('\\', (string) $class);
+        return end($parts) . ($method !== null ? '::' . $method : '');
+    }
+
     public static function loadManifest(string $manifestPath = self::DEFAULT_MANIFEST_PATH): ?array
     {
         $manifestPath = self::resolvePath($manifestPath);
@@ -452,7 +482,7 @@ class PathManifest
                 if (self::hasSeparateHandlers($routes[$routePath])) {
                     // Only the handlers this function serves get its schema.
                     foreach ($routes[$routePath]['handlers'] as &$handler) {
-                        if (self::viewMatches((string) ($handler['view'] ?? ''), (string) ($entry['function'] ?? ''), (string) ($entry['file'] ?? ''))) {
+                        if (self::sameAction((string) ($handler['view'] ?? ''), $entry)) {
                             self::applyInputEntry($handler, $entry);
                         }
                     }
@@ -510,8 +540,6 @@ class PathManifest
      */
     private static function routesForEntry(array $entry, array $routes): array
     {
-        $fn = (string) ($entry['function'] ?? '');
-        $file = (string) ($entry['file'] ?? '');
         $matches = [];
         foreach ($routes as $path => $data) {
             if (!is_array($data)) {
@@ -524,7 +552,7 @@ class PathManifest
                 }
             }
             foreach (array_unique($views) as $view) {
-                if (self::viewMatches($view, $fn, $file)) {
+                if (self::sameAction($view, $entry)) {
                     $matches[] = (string) $path;
                     break;
                 }

@@ -501,7 +501,7 @@ final class LaravelRoutes
         $this->routes[$norm]['handlers'] = PathManifest::addHandler($this->routes[$norm]['handlers'], $host, $methods, $view);
     }
 
-    /** "Controller::method" in the short form InputSchema matches against, or '' for closures. */
+    /** The fully qualified "App\Http\Controllers\OrderController::method", or '' for closures. */
     private function view($action, string $groupController): string
     {
         if ($action instanceof Node\Expr\Array_ && count($action->items) === 2) {
@@ -514,8 +514,7 @@ final class LaravelRoutes
         if ($action instanceof Node\Scalar\String_) {
             if (strpos($action->value, '@') !== false) {
                 [$class, $method] = explode('@', $action->value, 2);
-                $parts = explode('\\', $class);
-                return end($parts) . '::' . $method;
+                return ltrim($class, '\\') . '::' . $method;
             }
             if ($groupController !== '') {
                 return $groupController . '::' . $action->value;
@@ -529,7 +528,8 @@ final class LaravelRoutes
     {
         if ($expr instanceof Node\Expr\ClassConstFetch && $expr->class instanceof Node\Name
             && $expr->name instanceof Node\Identifier && strtolower($expr->name->toString()) === 'class') {
-            return $expr->class->getLast();
+            $resolved = $expr->class->getAttribute('resolvedName');
+            return ltrim(($resolved instanceof Node\Name ? $resolved : $expr->class)->toString(), '\\');
         }
         return '';
     }
@@ -601,7 +601,12 @@ final class LaravelRoutes
             return null;
         }
         try {
-            return $this->parser->parse((string) file_get_contents($file)) ?? [];
+            $stmts = $this->parser->parse((string) file_get_contents($file)) ?? [];
+            // Record what each class name refers to (use imports, aliases, the namespace) without
+            // rewriting the names this reader matches on, such as Route.
+            $traverser = new \PhpParser\NodeTraverser();
+            $traverser->addVisitor(new \PhpParser\NodeVisitor\NameResolver(null, ['replaceNodes' => false]));
+            return $traverser->traverse($stmts);
         } catch (\Throwable $e) {
             $this->failed[self::key($file)] = true;
             return null;

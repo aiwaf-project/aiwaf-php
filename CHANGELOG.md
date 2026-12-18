@@ -34,6 +34,18 @@ Runtime dependency: `nikic/php-parser`.
   applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
   request method, so they can't pick a handler and return `ambiguous` on such paths: use
   `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
+- **Controller identity:** a route's action is recorded with its fully qualified class
+  (`App\Http\Controllers\Shop\OrderController::store`), resolving `use` imports and aliases,
+  by `init`, Artisan and the Laravel middleware alike. Aliased controllers now get their schemas,
+  and two controllers with the same short name no longer share one. Manifests written by earlier
+  versions keep working, but regenerate them to get these.
+- **Input reads in any position:** reads nested in call arguments, array values, `match`, closures,
+  `switch` and `echo` are found, and so are sinks nested at any depth. `$request->email`,
+  `$request['age']`, `json('key')`, `collect('key')`, `only([...])` and `has()`/`filled()` record
+  their keys; `all()`, `except()`, argument-less `json()`/`collect()` and computed keys mark the
+  schema incomplete. Assignments such as `$_POST['x'] = 1` are not reads. A cast such as
+  `(int) $request->input('n')` doesn't type the input; `integer()`, `float()` and `boolean()` do.
+  Actions relative to a route namespace (`'Admin\OrderController@store'`) match their class.
 - **Rate limiting:** sliding windows in memory, SQLite, Redis and APCu, with a soft limit (429)
   and a flood threshold (403 and a block). Keys are IP and path by default
   (`AIWAF_RATE_KEY_MODE=ip` for IP only). The per-route limits `init` suggests in the manifest

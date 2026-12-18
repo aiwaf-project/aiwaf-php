@@ -270,6 +270,26 @@ final class RouteRisks
      * without the port) and, when the framework has already routed it, the route it matched as
      * ['domain' => string|null, 'view' => "Controller::action"].
      */
+    /**
+     * Whether a manifest view is the action the framework matched. Both are qualified normally;
+     * a short manifest view (from a plain-PHP scan) is compared by the class's short name.
+     */
+    private static function sameView(string $manifestView, string $matchedView): bool
+    {
+        $manifestView = ltrim($manifestView, '\\');
+        $matchedView = ltrim($matchedView, '\\');
+        if ($manifestView === $matchedView) {
+            return true;
+        }
+        if (strpos($manifestView, '\\') !== false) {
+            // A view relative to a route namespace: Admin\OrderController::store for
+            // App\Http\Controllers\Admin\OrderController::store.
+            return substr($matchedView, -strlen($manifestView) - 1) === '\\' . $manifestView;
+        }
+        return strpos($manifestView, '\\') === false
+            && $manifestView === PathManifest::shortView($matchedView);
+    }
+
     public function setRequestContext(string $host, ?array $matched = null): void
     {
         $host = strtolower(trim($host));
@@ -301,13 +321,13 @@ final class RouteRisks
             $domain = strtolower((string) ($this->matchedRoute['domain'] ?? ''));
             $view = strtolower((string) ($this->matchedRoute['view'] ?? ''));
             $exact = array_values(array_filter($candidates, static function (array $h) use ($domain, $view): bool {
-                return $h['host'] === $domain && ($view === '' || $h['view'] === $view);
+                return $h['host'] === $domain && ($view === '' || self::sameView($h['view'], $view));
             }));
             if ($exact === [] && $view !== '') {
                 // The manifest may not know the domain as Laravel resolved it (a computed domain,
                 // or a stale manifest): the action Laravel matched still identifies the handler.
                 $exact = array_values(array_filter($candidates, static function (array $h) use ($view): bool {
-                    return $h['view'] === $view;
+                    return self::sameView($h['view'], $view);
                 }));
             }
             $candidates = $exact;

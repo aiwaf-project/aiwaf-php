@@ -95,8 +95,8 @@ class TestRouteHandlers extends TestCase
             }
             ksort($byView);
             $this->assertSame([
-                'OrderController::index' => [['GET'], ['filter']],
-                'OrderController::store' => [['POST'], ['item']],
+                'App\\Http\\Controllers\\OrderController::index' => [['GET'], ['filter']],
+                'App\\Http\\Controllers\\OrderController::store' => [['POST'], ['item']],
             ], $byView);
 
             $risks = $this->strict($manifest);
@@ -112,7 +112,7 @@ class TestRouteHandlers extends TestCase
                 $views[$handler['view']] = array_keys($handler['inputs'] ?? []);
             }
             ksort($views);
-            $this->assertSame(['OrderController::index' => ['filter'], 'OrderController::store' => ['item']], $views);
+            $this->assertSame(['App\\Http\\Controllers\\OrderController::index' => ['filter'], 'App\\Http\\Controllers\\OrderController::store' => ['item']], $views);
             $this->assertNull($this->review($risks, 'POST', '', 'item=7'));
             $this->assertSame('unexpected', $this->review($risks, 'GET', 'item=7'));
             $this->assertSame('unexpected', $this->review($risks, 'POST', '', 'filter=open'));
@@ -145,7 +145,7 @@ class TestRouteHandlers extends TestCase
         $this->assertNull($this->review($risks, 'POST', '', 'pallets=3'));
 
         // The route the framework matched wins over the Host header.
-        $risks->setRequestContext('localhost', ['domain' => 'wholesale.example.com', 'view' => 'WholesaleController::store']);
+        $risks->setRequestContext('localhost', ['domain' => 'wholesale.example.com', 'view' => 'App\\Http\\Controllers\\WholesaleController::store']);
         $this->assertNull($this->review($risks, 'POST', '', 'pallets=3'));
         $this->assertSame('unexpected', $this->review($risks, 'POST', '', 'basket=3'));
     }
@@ -179,7 +179,7 @@ class TestRouteHandlers extends TestCase
             'methods' => ['GET', 'POST'],
             'handlers' => [
                 ['host' => '', 'methods' => ['GET'], 'view' => 'A::show', 'inputs' => ['id' => 'int']],
-                ['host' => '', 'methods' => ['POST'], 'view' => 'A::update', 'inputs' => ['id' => 'int']],
+                ['host' => '', 'methods' => ['POST'], 'view' => 'A::update', 'inputs' => ['id' => 'uuid']],
             ],
         ]]]);
         $result = $risks->reviewFoundMethod('GET', '/orders/abc', '', '', 65536, 'sql_comment', 'path');
@@ -192,7 +192,7 @@ class TestRouteHandlers extends TestCase
         $this->routes("Route::get('/orders', [OrderController::class, 'index']);\n"
             . "Route::post('/orders', [OrderController::class, 'store']);\nthis is not php (\n");
         $entry = InputSchema::discoverRoutes($this->dir, 'laravel')['/orders'];
-        $this->assertSame(['OrderController::index', 'OrderController::store'], array_column($entry['handlers'], 'view'));
+        $this->assertSame(['App\\Http\\Controllers\\OrderController::index', 'App\\Http\\Controllers\\OrderController::store'], array_column($entry['handlers'], 'view'));
     }
 
     public function testALaterRouteForTheSameHostAndMethodReplacesTheEarlierOne(): void
@@ -225,8 +225,8 @@ class TestRouteHandlers extends TestCase
         foreach ($manifest['routes']['/orders']['handlers'] as $handler) {
             $handlers[$handler['view']] = [$handler['inputs'], $handler['inputs_by_method']];
         }
-        $this->assertSame([['page' => 'int'], ['GET' => ['page']]], $handlers['OrderController::index']);
-        $this->assertSame([['qty' => 'int'], ['POST' => ['qty']]], $handlers['OrderController::store']);
+        $this->assertSame([['page' => 'int'], ['GET' => ['page']]], $handlers['App\\Http\\Controllers\\OrderController::index']);
+        $this->assertSame([['qty' => 'int'], ['POST' => ['qty']]], $handlers['App\\Http\\Controllers\\OrderController::store']);
         $this->assertArrayNotHasKey('inputs', $manifest['routes']['/orders']);
     }
 
@@ -235,7 +235,7 @@ class TestRouteHandlers extends TestCase
         $this->routes("Route::get('/orders', [OrderController::class, 'index']);\nRoute::post('/orders', [OrderController::class, 'store']);\n");
         $manifest = PathManifest::buildManifest('laravel', InputSchema::discoverRoutes($this->dir, 'laravel'));
         $stats = PathManifest::applyAuditReport($manifest, ['findings' => [
-            ['function' => 'OrderController::store', 'file' => 'x.php', 'sink' => 'sql', 'source' => "\$_POST['item']", 'confidence' => 'high'],
+            ['function' => 'App\\Http\\Controllers\\OrderController::store', 'file' => 'x.php', 'sink' => 'sql', 'source' => "\$_POST['item']", 'confidence' => 'high'],
         ], 'inputs' => []]);
         $this->assertSame(1, $stats['linked']);
         $this->assertSame('item', $manifest['routes']['/orders']['injection_risks'][0]['input']);
@@ -265,9 +265,9 @@ class TestRouteHandlers extends TestCase
             . ' ' . implode(',', array_keys($h['inputs'] ?? [])), $handlers);
         sort($summary);
         $this->assertSame([
-            ' GET OrderController::index filter',
-            ' POST OrderController::store item',
-            'wholesale.example.com POST WholesaleController::store pallets',
+            ' GET App\\Http\\Controllers\\OrderController::index filter',
+            ' POST App\\Http\\Controllers\\OrderController::store item',
+            'wholesale.example.com POST App\\Http\\Controllers\\WholesaleController::store pallets',
         ], $summary);
     }
 
@@ -313,7 +313,7 @@ class TestRouteHandlers extends TestCase
             . "Route::post('/orders', [RetailController::class, 'store'])->domain('Retail.Example.com');\n");
         $manifest = $this->manifest();
         $hosts = array_column($manifest['routes']['/orders']['handlers'], 'host', 'view');
-        $this->assertSame(['WholesaleController::store' => '?', 'RetailController::store' => 'retail.example.com'], $hosts);
+        $this->assertSame(['App\\Http\\Controllers\\WholesaleController::store' => '?', 'App\\Http\\Controllers\\RetailController::store' => 'retail.example.com'], $hosts);
         $warnings = InputSchema::discoveryWarnings();
         $this->assertCount(1, $warnings);
         $this->assertStringContainsString('computed', $warnings[0]);
@@ -325,7 +325,7 @@ class TestRouteHandlers extends TestCase
         $risks->setRequestContext('wholesale.example.com');
         $this->assertNull($this->review($risks, 'POST', '', 'pallets=3'));
         // The matched route's action picks it even though the manifest can't name its domain.
-        $risks->setRequestContext('localhost', ['domain' => 'wholesale.example.com', 'view' => 'WholesaleController::store']);
+        $risks->setRequestContext('localhost', ['domain' => 'wholesale.example.com', 'view' => 'App\\Http\\Controllers\\WholesaleController::store']);
         $this->assertNull($this->review($risks, 'POST', '', 'pallets=3'));
         $this->assertSame('unexpected', $this->review($risks, 'POST', '', 'basket=3'));
     }
