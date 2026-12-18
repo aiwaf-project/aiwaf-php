@@ -134,7 +134,14 @@ class IsolationForest
             }
 
             $tmp = $path . '.' . uniqid('tmp_', true);
-            $payload = json_encode($this->trees, JSON_PRETTY_PRINT);
+            $artifact = [
+                'schema_version' => '1.0',
+                'n_trees' => $this->nTrees,
+                'sample_size' => $this->sampleSize,
+                'trained_at' => gmdate('Y-m-d\TH:i:s\Z'),
+                'trees' => $this->trees,
+            ];
+            $payload = json_encode($artifact, JSON_PRETTY_PRINT);
             if (file_put_contents($tmp, $payload) === false) {
                 @unlink($tmp);
                 throw new \RuntimeException('Unable to write model temp file: ' . $tmp);
@@ -152,7 +159,29 @@ class IsolationForest
 
     public function loadModel(string $path): void
     {
-        $this->trees = json_decode(file_get_contents($path), true);
+        if (!is_file($path)) {
+            throw new \RuntimeException('Model file does not exist: ' . $path);
+        }
+        $size = filesize($path);
+        if ($size === false || $size > 52428800) {
+            throw new \RuntimeException('Model file exceeds maximum allowed size: ' . $path);
+        }
+        $raw = file_get_contents($path);
+        $decoded = json_decode((string) $raw, true);
+        if (!is_array($decoded)) {
+            throw new \RuntimeException('Invalid model JSON in ' . $path);
+        }
+        if (isset($decoded['trees']) && is_array($decoded['trees'])) {
+            $this->trees = $decoded['trees'];
+            if (isset($decoded['n_trees']) && is_int($decoded['n_trees'])) {
+                $this->nTrees = max(1, $decoded['n_trees']);
+            }
+            if (isset($decoded['sample_size']) && is_int($decoded['sample_size'])) {
+                $this->sampleSize = max(2, $decoded['sample_size']);
+            }
+            return;
+        }
+        $this->trees = $decoded;
     }
 }
 

@@ -1,0 +1,52 @@
+# Changelog
+
+## 1.2.0 — first tagged release
+
+Requires PHP 8.0 or later (was documented as 7.4). Runtime dependency: `nikic/php-parser`.
+
+### Protection
+
+- **Request inspection:** SQL injection (paths, query values, selected headers, form fields, and
+  bounded JSON/XML bodies, including gzip and deflate) and remote code execution payloads (JNDI,
+  serialized objects, template escapes, command probes, webshells, prototype-pollution keys),
+  matching the Python and Rust engine on the shared test cases.
+- **Route manifests:** `.aiwaf/paths.json` routes add method validation, input schema checks
+  (`AIWAF_ROUTE_SCHEMA_MODE`) and injection-risk checks per route.
+- **Rate limiting:** sliding windows in memory, SQLite, Redis and APCu, with a soft limit (429)
+  and a flood threshold (403 and a block). Keys are IP and path by default
+  (`AIWAF_RATE_KEY_MODE=ip` for IP only).
+- **Request body size limit** (413), probe-path blocking, form timing (409 for an expired page),
+  UUID tamper scoring after responses, geo allow and block lists, and IP reputation with
+  progressive block durations.
+- **Profiles:** `balanced`, `strict` and `monitor` (`AIWAF_PROFILE`). Monitor logs what it would
+  block and never denies a request, including when a backend such as Redis or APCu is down.
+- **Trusted proxies:** `X-Forwarded-For` and `X-Real-IP` count only from trusted peers
+  (`AIWAF_TRUSTED_PROXIES`, with `default` and `cloudflare` presets). `AIWAF_PROXY_HEADER`
+  (`x-forwarded-for`, `x-real-ip` or `auto`) names the header your proxy sets, so a client can't
+  supply the other one.
+- **WebSocket guard** with Ratchet and Swoole adapters.
+
+### Frameworks
+
+- **Laravel:** `AiwafMiddleware` (alias `aiwaf`), a publishable `config/aiwaf.php` that AIWAF
+  reads, and `aiwaf:audit`, `aiwaf:diagnose`, `aiwaf:train` and `aiwaf:init` commands.
+- **Symfony:** `AiwafBundle` and `AiwafSubscriber`, which runs after routing and the firewall, so
+  route attributes and the signed-in user are known.
+- **Route attributes:** `#[AiwafExempt]`, `#[AiwafRateLimit]`, `#[AiwafOnly]` and
+  `#[AiwafExcept]` (and docblock equivalents) apply to every protection. A route's own rate limit
+  wins over a broader path rule.
+
+### Tools
+
+- `bin/aiwaf`: `init`, `audit` (text, JSON, SARIF; baselines), `diagnose`, `list`, `geo-block`,
+  `reset`, `train`, `whois`, `block` and `unblock`. `diagnose` warns about settings that are valid
+  but probably wrong, such as the per-process `memory` rate limit backend.
+
+### Upgrading from dev-main
+
+- **Runtime state moved out of the package.** Installed with Composer, the blocklist, learned
+  keywords, trained model, feature log, rate limit database and honeypot timing now live in
+  `<project>/aiwaf_data` (or `AIWAF_RESOURCE_DIR`), not `vendor/aayushgauba/aiwaf/resources`.
+  Copy the old files across if you want to keep them, and run `php
+  vendor/aayushgauba/aiwaf/setup.php` to create the folder.
+- The package no longer ships a sample blocklist or lock files.

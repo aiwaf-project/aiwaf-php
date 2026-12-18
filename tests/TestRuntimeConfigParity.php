@@ -34,6 +34,10 @@ class TestRuntimeConfigParity extends TestCase
         $this->setEnv('AIWAF_EXEMPT_IPS', '203.0.113.1,198.51.100.0/24');
         $this->setEnv('AIWAF_RATE_LIMIT_BACKEND', 'db');
         $this->setEnv('AIWAF_RATE_LIMIT_DB_PATH', '/tmp/aiwaf-rate-limit.sqlite');
+        $this->setEnv('AIWAF_MAX_BODY_BYTES', '4096');
+        $this->setEnv('AIWAF_RATE_KEY_MODE', 'ip');
+        $this->setEnv('AIWAF_RATE_SOFT_BLOCK_BLOCKLIST', 'true');
+        $this->setEnv('AIWAF_MAX_HEADER_BYTES', '16384');
 
         $config = new RuntimeConfig([], null, true);
 
@@ -46,6 +50,10 @@ class TestRuntimeConfigParity extends TestCase
         $this->assertSame(['203.0.113.1', '198.51.100.0/24'], $config->get('rate_limiting.exempt_ips'));
         $this->assertSame('db', $config->get('rate_limiting.backend'));
         $this->assertSame('/tmp/aiwaf-rate-limit.sqlite', $config->get('rate_limiting.db_path'));
+        $this->assertSame(4096, $config->get('security.max_body_bytes'));
+        $this->assertSame('ip', $config->get('rate_limiting.key_mode'));
+        $this->assertTrue($config->get('rate_limiting.soft_block_blocklist'));
+        $this->assertSame(16384, $config->get('header_validation.max_header_bytes'));
     }
 
     public function testLoadsFromFileAndMerges(): void

@@ -21,12 +21,185 @@ if (!$loaded) {
 }
 
 use AIWAF\AIWAF;
-use AIWAF\IPBlocker;
+use AIWAF\Config;
 use AIWAF\Core\GeoIP;
+use AIWAF\Core\InjectionAnalysis;
+use AIWAF\Core\InputSchema;
+use AIWAF\Core\InputSources;
+use AIWAF\Core\PathManifest;
+use AIWAF\Core\PolicyCsvStorage;
+use AIWAF\Core\StorageSchema;
+use AIWAF\Core\Telemetry;
+use AIWAF\DynamicKeywordManager;
+use AIWAF\IPBlocker;
 
 $command = $argv[1] ?? 'help';
+$args = array_slice($argv, 2);
+
+function parseCliFlags(array $args): array
+{
+    $flags = [];
+    $positional = [];
+    foreach ($args as $arg) {
+        if (strpos($arg, '--') === 0) {
+            $eq = strpos($arg, '=');
+            if ($eq !== false) {
+                $flags[substr($arg, 2, $eq - 2)] = substr($arg, $eq + 1);
+            } else {
+                $flags[substr($arg, 2)] = true;
+            }
+        } else {
+            $positional[] = $arg;
+        }
+    }
+    return [$flags, $positional];
+}
 
 switch ($command) {
+    case 'audit':
+        [$flags, $positional] = parseCliFlags($args);
+        $target = $positional[0] ?? '.';
+        $format = strtolower((string) ($flags['format'] ?? 'text'));
+        $includeTests = !empty($flags['include-tests']);
+        $failOnFindings = !empty($flags['fail-on-findings']);
+        $outputPath = is_string($flags['output'] ?? null) ? $flags['output'] : null;
+        $manifestPath = is_string($flags['manifest'] ?? null) ? $flags['manifest'] : null;
+        $baselinePath = is_string($flags['baseline'] ?? null) ? $flags['baseline'] : null;
+
+        try {
+            $report = InjectionAnalysis::analyzePath($target, $includeTests);
+            if ($baselinePath !== null) {
+                $baseline = json_decode((string) @file_get_contents($baselinePath), true);
+                if (!is_array($baseline)) {
+                    fwrite(STDERR, "Invalid baseline JSON: $baselinePath\n");
+                    exit(2);
+                }
+                $report = InjectionAnalysis::applyBaseline($report, $baseline);
+            }
+        } catch (\Throwable $e) {
+            fwrite(STDERR, $e->getMessage() . "\n");
+            exit(2);
+        }
+
+        if ($format === 'json') {
+            $rendered = InjectionAnalysis::toJson($report);
+        } elseif ($format === 'sarif') {
+            $rendered = InjectionAnalysis::toSarif($report);
+        } else {
+            $rendered = InjectionAnalysis::formatReport($report);
+        }
+
+        if ($outputPath !== null) {
+            file_put_contents($outputPath, $rendered . "\n");
+        } else {
+            echo $rendered . "\n";
+        }
+
+        if ($manifestPath !== null) {
+            $manifest = PathManifest::loadManifest($manifestPath);
+            if ($manifest === null) {
+                fwrite(STDERR, "Manifest not found: $manifestPath\n");
+                exit(2);
+            }
+            $counts = PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+            PathManifest::writeManifest($manifest, $manifestPath);
+            echo sprintf(
+                "Updated %s (routes=%d, linked=%d, unlinked=%d)\n",
+                $manifestPath,
+                $counts['routes'],
+                $counts['linked'],
+                $counts['unlinked']
+            );
+        }
+
+        exit($failOnFindings && !empty($report['findings']) ? 1 : 0);
+
+    case 'init':
+        [$flags, $positional] = parseCliFlags($args);
+        $framework = (string) ($flags['framework'] ?? 'auto');
+        $source = (string) ($flags['source'] ?? '.');
+        $output = (string) ($flags['output'] ?? PathManifest::DEFAULT_MANIFEST_PATH);
+        $noAudit = !empty($flags['no-audit']);
+
+        $routes = InputSchema::discoverRoutes($source, $framework);
+        if ($routes === []) {
+            fwrite(STDERR, "No routes found in $source; $output was not written.\n");
+            exit(1);
+        }
+
+        $resolvedFw = $framework === 'auto'
+            ? (is_dir($source . '/routes') ? 'laravel' : (is_dir($source . '/config/routes') ? 'symfony' : 'php'))
+            : $framework;
+        $manifest = PathManifest::buildManifest($resolvedFw, $routes);
+        if (!$noAudit) {
+            $report = InjectionAnalysis::analyzePath($source, false);
+            PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+        }
+        PathManifest::writeManifest($manifest, $output);
+        echo "Generated $output\n";
+        echo "Framework: " . $manifest['framework'] . "\n";
+        echo "Routes: " . count($manifest['routes']) . "\n";
+        echo "Context hash: " . $manifest['context_hash'] . "\n";
+        echo "Policy hash: " . $manifest['policy_hash'] . "\n";
+        break;
+
+    case 'diagnose':
+        [$flags] = parseCliFlags($args);
+        $diag = Telemetry::diagnose(Config::toRuntimeConfig());
+        echo json_encode($diag, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'list':
+        $what = $args[0] ?? 'all';
+        $dataDir = getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR;
+        $storage = is_dir($dataDir) ? new PolicyCsvStorage($dataDir) : null;
+        $out = [];
+        if ($what === 'all' || $what === 'blocklist' || $what === 'blacklist') {
+            $out['blocklist'] = IPBlocker::getBlockedEntries();
+        }
+        if ($what === 'all' || $what === 'keywords') {
+            $out['keywords'] = DynamicKeywordManager::getKeywords();
+        }
+        if ($what === 'all' || $what === 'allowlist' || $what === 'whitelist') {
+            $out['allowlist'] = $storage ? $storage->readAllowlist() : [];
+        }
+        if ($what === 'all' || $what === 'geo') {
+            $out['geo_blocked_countries'] = $storage ? $storage->readGeoBlockedCountries() : [];
+        }
+        echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'geo-block':
+        $action = $args[0] ?? 'list';
+        $code = strtoupper(trim((string) ($args[1] ?? '')));
+        $dataDir = getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR;
+        $storage = new PolicyCsvStorage($dataDir);
+        if ($action === 'add' && $code !== '') {
+            $storage->updateCountry($code, false);
+            echo "Added $code to geo blocklist.\n";
+        } elseif ($action === 'remove' && $code !== '') {
+            $storage->updateCountry($code, true);
+            echo "Removed $code from geo blocklist.\n";
+        } else {
+            echo json_encode($storage->readGeoBlockedCountries(), JSON_PRETTY_PRINT) . "\n";
+        }
+        break;
+
+    case 'reset':
+        [$flags] = parseCliFlags($args);
+        $resetAll = !empty($flags['all']) || (empty($flags['blocklist']) && empty($flags['keywords']));
+        if ($resetAll || !empty($flags['blocklist'])) {
+            foreach (IPBlocker::getBlockedIps() as $ip) {
+                IPBlocker::unblockIp($ip);
+            }
+            echo "Blocklist cleared.\n";
+        }
+        if ($resetAll || !empty($flags['keywords'])) {
+            DynamicKeywordManager::resetKeywords();
+            echo "Dynamic keywords reset.\n";
+        }
+        break;
+
     case 'train':
     case 'detect-and-train':
         echo "Running AIWAF Anomaly Detection and Training...\n";
@@ -48,7 +221,6 @@ switch ($command) {
         echo "Performing WHOIS lookup for $ip...\n";
         $country = GeoIP::lookupCountry($ip);
         echo "Country: " . ($country ?: 'Unknown') . "\n";
-        // Simple fallback WHOIS via shell for linux/mac if available, or just a note on Windows
         if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
             echo "Detailed WHOIS lookup is not natively supported on Windows without third-party tools.\n";
         } else {
@@ -81,10 +253,16 @@ switch ($command) {
         echo "AIWAF CLI Management Tool\n";
         echo "Usage: bin/aiwaf <command> [args]\n\n";
         echo "Commands:\n";
+        echo "  init                 Discover routes, audit injection risks, and generate .aiwaf/paths.json.\n";
+        echo "  audit [path]         Static source analysis for injection sinks (text, json, sarif).\n";
+        echo "  diagnose             Print runtime configuration, manifest, model, and extension diagnostics.\n";
+        echo "  list [type]          List blocklist, allowlist, keywords, geo, or all.\n";
+        echo "  geo-block <op> [cc]  Manage geo-blocked countries (add, remove, list).\n";
+        echo "  reset                Clear blocklist and/or dynamic keywords.\n";
         echo "  train                Parse access logs, train the AI model, and block anomalies.\n";
         echo "  whois <ip>           Lookup country and WHOIS information for an IP.\n";
-        echo "  block <ip>           Manually add an IP to the WAF blacklist.\n";
-        echo "  unblock <ip>         Manually remove an IP from the WAF blacklist.\n";
+        echo "  block <ip>           Manually add an IP to the WAF blocklist.\n";
+        echo "  unblock <ip>         Manually remove an IP from the WAF blocklist.\n";
         echo "  help                 Show this help message.\n";
         break;
 }

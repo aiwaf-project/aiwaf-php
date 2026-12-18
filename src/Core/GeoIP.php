@@ -16,15 +16,16 @@ final class GeoIP
             return null;
         }
 
-        if (!class_exists('MaxMind\\Db\\Reader')) {
-            return null;
-        }
-
         try {
-            $readerClass = 'MaxMind\\Db\\Reader';
-            $reader = new $readerClass($resolvedDbPath);
-            $raw = $reader->get($ip);
-            $reader->close();
+            if (class_exists('MaxMind\\Db\\Reader')) {
+                $readerClass = 'MaxMind\\Db\\Reader';
+                $reader = new $readerClass($resolvedDbPath);
+                $raw = $reader->get($ip);
+                $reader->close();
+            } else {
+                $reader = new MmdbReader($resolvedDbPath);
+                $raw = $reader->get($ip);
+            }
 
             if (!is_array($raw)) {
                 return null;
@@ -42,8 +43,8 @@ final class GeoIP
      */
     private static function resolveDbPath(?string $dbPath): ?string
     {
-        if (is_string($dbPath) && $dbPath !== '' && file_exists($dbPath)) {
-            return $dbPath;
+        if (is_string($dbPath) && $dbPath !== '') {
+            return file_exists($dbPath) ? $dbPath : null;
         }
 
         $defaultPath = dirname(__DIR__) . '/geolock/ipinfo_lite.mmdb';

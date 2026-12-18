@@ -107,8 +107,10 @@ class TestAdaptersParity extends TestCase
 
         $pdo = $this->getMockBuilder(PDO::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['prepare'])
+            ->onlyMethods(['prepare', 'getAttribute'])
             ->getMock();
+
+        $pdo->method('getAttribute')->with(PDO::ATTR_DRIVER_NAME)->willReturn('sqlite');
 
         $pdo->expects($this->exactly(2))
             ->method('prepare')
@@ -124,8 +126,10 @@ class TestAdaptersParity extends TestCase
     {
         $pdo = $this->getMockBuilder(PDO::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['prepare'])
+            ->onlyMethods(['prepare', 'getAttribute'])
             ->getMock();
+
+        $pdo->method('getAttribute')->with(PDO::ATTR_DRIVER_NAME)->willReturn('sqlite');
 
         $pdo->expects($this->once())
             ->method('prepare')

@@ -82,15 +82,29 @@ final class RuntimeConfig
     {
         $mappings = [
             'AIWAF_STORAGE_BACKEND' => ['storage.backend', 'string'],
+            'AIWAF_PROFILE' => ['profile', 'string'],
+            'AIWAF_PATH_RULES' => ['path_rules', 'json'],
+            'AIWAF_PATH_MANIFEST' => ['manifest_path', 'string'],
+            'AIWAF_ROUTE_SCHEMA_MODE' => ['route_schema.mode', 'string'],
+            'AIWAF_STRICT_INPUTS' => ['route_schema.strict_inputs', 'bool'],
+            'AIWAF_STRICT_INPUTS_ALLOW' => ['route_schema.allow', 'list'],
+            'AIWAF_STRICT_INPUTS_EXEMPT' => ['route_schema.exempt', 'list'],
             'AIWAF_STORAGE_FILE_PATH' => ['storage.file_path', 'string'],
+            'AIWAF_STORAGE_DB_PATH' => ['storage.db_path', 'string'],
+            'AIWAF_STORAGE_DB_DSN' => ['storage.db_dsn', 'string'],
+            'AIWAF_DATA_DIR' => ['storage.data_dir', 'string'],
             'AIWAF_HEADER_VALIDATION_ENABLED' => ['header_validation.enabled', 'bool'],
             'AIWAF_HEADER_BLOCK_SUSPICIOUS' => ['header_validation.block_suspicious', 'bool'],
             'AIWAF_HEADER_QUALITY_THRESHOLD' => ['header_validation.quality_threshold', 'int'],
             'AIWAF_HEADER_EXEMPT_PATHS' => ['header_validation.exempt_paths', 'list'],
+            'AIWAF_TRUST_LEGITIMATE_BOTS' => ['header_validation.trust_legitimate_bots', 'bool'],
             'AIWAF_RATE_LIMITING_ENABLED' => ['rate_limiting.enabled', 'bool'],
             'AIWAF_RATE_LIMIT_BACKEND' => ['rate_limiting.backend', 'string'],
             'AIWAF_RATE_MAX_REQUESTS' => ['rate_limiting.max_requests', 'int'],
             'AIWAF_RATE_WINDOW_SECONDS' => ['rate_limiting.window_seconds', 'int'],
+            'AIWAF_RATE_FLOOD_THRESHOLD' => ['rate_limiting.flood_threshold', 'int'],
+            'AIWAF_RATE_KEY_MODE' => ['rate_limiting.key_mode', 'string'],
+            'AIWAF_RATE_SOFT_BLOCK_BLOCKLIST' => ['rate_limiting.soft_block_blocklist', 'bool'],
             'AIWAF_EXEMPT_IPS' => ['rate_limiting.exempt_ips', 'list'],
             'AIWAF_RATE_LIMIT_DB_PATH' => ['rate_limiting.db_path', 'string'],
             'AIWAF_RATE_LIMIT_DB' => ['rate_limiting.db_path', 'string'],
@@ -100,19 +114,46 @@ final class RuntimeConfig
             'AIWAF_RATE_LIMIT_REDIS_DATABASE' => ['rate_limiting.redis.database', 'int'],
             'AIWAF_RATE_LIMIT_REDIS_TIMEOUT' => ['rate_limiting.redis.timeout', 'float'],
             'AIWAF_IP_KEYWORD_BLOCK_ENABLED' => ['ip_keyword_block.enabled', 'bool'],
+            'AIWAF_KEYWORD_LEARNING_ENABLED' => ['ip_keyword_block.keyword_learning_enabled', 'bool'],
+            'AIWAF_INJECTION_RISK_MODE' => ['injection_risk.mode', 'string'],
             'AIWAF_HONEYPOT_ENABLED' => ['honeypot.enabled', 'bool'],
+            'AIWAF_HONEYPOT_MIN_FORM_TIME' => ['honeypot.min_form_time', 'float'],
+            'AIWAF_HONEYPOT_MAX_PAGE_TIME' => ['honeypot.max_page_time', 'float'],
+            'AIWAF_HONEYPOT_STATE_DIR' => ['honeypot.state_dir', 'string'],
+            'AIWAF_HONEYPOT_BACKEND' => ['honeypot.backend', 'string'],
             'AIWAF_GEO_BLOCK_ENABLED' => ['geo_block.enabled', 'bool'],
             'AIWAF_GEO_ALLOW_COUNTRIES' => ['geo_block.allow_countries', 'list'],
             'AIWAF_GEO_BLOCK_COUNTRIES' => ['geo_block.block_countries', 'list'],
             'AIWAF_AI_ANOMALY_ENABLED' => ['ai_anomaly.enabled', 'bool'],
             'AIWAF_UUID_TAMPER_ENABLED' => ['uuid_tamper.enabled', 'bool'],
+            'AIWAF_UUID_SCORE_ENABLED' => ['uuid_tamper.score_enabled', 'bool'],
+            'AIWAF_UUID_SCORE_WINDOW_SECONDS' => ['uuid_tamper.window_seconds', 'int'],
+            'AIWAF_UUID_SCORE_BLOCK_THRESHOLD' => ['uuid_tamper.block_threshold', 'int'],
             'AIWAF_LOGGING_MIDDLEWARE_ENABLED' => ['logging_middleware.enabled', 'bool'],
+            'AIWAF_LOGGING_MIDDLEWARE_DIR' => ['logging_middleware.log_dir', 'string'],
+            'AIWAF_LOGGING_MIDDLEWARE_FORMAT' => ['logging_middleware.log_format', 'string'],
             'AIWAF_BLACKLIST_DEFAULT_DURATION' => ['blacklist.default_block_duration', 'int'],
+            'AIWAF_BLOCKLIST_DEFAULT_DURATION' => ['blacklist.default_block_duration', 'int'],
             'AIWAF_BLACKLIST_PERMANENT_THRESHOLD' => ['blacklist.permanent_block_threshold', 'int'],
+            'AIWAF_BLOCKLIST_PERMANENT_THRESHOLD' => ['blacklist.permanent_block_threshold', 'int'],
             'AIWAF_BLACKLIST_AUTO_UNBLOCK' => ['blacklist.auto_unblock_enabled', 'bool'],
+            'AIWAF_BLOCKLIST_AUTO_UNBLOCK' => ['blacklist.auto_unblock_enabled', 'bool'],
+            'AIWAF_REPUTATION_ENABLED' => ['blacklist.reputation_enabled', 'bool'],
+            'AIWAF_WEBSOCKET_ALLOWED_ORIGINS' => ['websocket.allowed_origins', 'list'],
+            'AIWAF_WEBSOCKET_MAX_CONNECTIONS_PER_IP' => ['websocket.max_connections_per_ip', 'int'],
+            'AIWAF_WEBSOCKET_MAX_MESSAGES' => ['websocket.max_messages', 'int'],
+            'AIWAF_WEBSOCKET_MESSAGE_WINDOW_SECONDS' => ['websocket.message_window_seconds', 'float'],
             'AIWAF_LOG_LEVEL' => ['logging.level', 'string'],
             'AIWAF_LOG_FILE' => ['logging.log_file', 'string'],
             'AIWAF_AI_ANOMALY_THRESHOLD' => ['ai_anomaly_threshold', 'float'],
+            'AIWAF_MAX_BODY_BYTES' => ['security.max_body_bytes', 'int'],
+            'AIWAF_SQL_INJECTION_MODE' => ['ip_keyword_block.sql_injection_mode', 'string'],
+            'AIWAF_PAYLOAD_MAX_BYTES' => ['ip_keyword_block.payload_max_bytes', 'int'],
+            'AIWAF_MAX_HEADER_LENGTH' => ['security.max_header_length', 'int'],
+            'AIWAF_MAX_HEADER_BYTES' => ['header_validation.max_header_bytes', 'int'],
+            'AIWAF_MAX_USER_AGENT_LENGTH' => ['header_validation.max_user_agent_length', 'int'],
+            'AIWAF_LOG_BLOCKED' => ['security.log_blocked_requests', 'bool'],
+            'AIWAF_LOG_SUSPICIOUS' => ['security.log_suspicious_requests', 'bool'],
         ];
 
         foreach ($mappings as $env => $target) {
@@ -135,6 +176,12 @@ final class RuntimeConfig
         $errors = [];
 
         $backend = (string) $this->get('storage.backend', '');
+        if (!in_array($this->get('profile'), ['balanced', 'strict', 'monitor'], true)) {
+            $errors[] = 'Invalid AIWAF_PROFILE';
+        }
+        if (!in_array($this->get('route_schema.mode'), ['monitor', 'enforce', 'off'], true)) {
+            $errors[] = 'Invalid AIWAF_ROUTE_SCHEMA_MODE';
+        }
         if (!in_array($backend, ['memory', 'file', 'csv', 'db'], true)) {
             $errors[] = 'Invalid storage backend: ' . $backend;
         }
@@ -143,14 +190,28 @@ final class RuntimeConfig
         if (!in_array($rateBackend, ['memory', 'db', 'redis', 'apcu'], true)) {
             $errors[] = 'Invalid rate limiting backend: ' . $rateBackend;
         }
+        if (!in_array($this->get('rate_limiting.key_mode'), ['ip', 'ip_only', 'ip_path'], true)) {
+            $errors[] = 'Invalid rate_limiting.key_mode';
+        }
+        $minFormTime = $this->get('honeypot.min_form_time');
+        $maxPageTime = $this->get('honeypot.max_page_time');
+        if (!is_numeric($minFormTime) || (float) $minFormTime < 0 || !is_numeric($maxPageTime)
+            || (float) $maxPageTime <= (float) $minFormTime) {
+            $errors[] = 'Invalid honeypot form timing limits';
+        }
 
         $checks = [
             ['header_validation.quality_threshold', 0, 20],
+            ['header_validation.max_header_bytes', 1024, 1048576],
+            ['header_validation.max_user_agent_length', 1, 8192],
             ['rate_limiting.max_requests', 1, 10000],
             ['rate_limiting.window_seconds', 1, 86400],
+            ['rate_limiting.flood_threshold', 1, 100000],
             ['blacklist.default_block_duration', 60, 86400 * 7],
             ['blacklist.permanent_block_threshold', 1, 100],
             ['security.max_header_length', 1024, 65536],
+            ['security.max_body_bytes', 1, 1073741824],
+            ['ip_keyword_block.payload_max_bytes', 1, 1048576],
         ];
 
         foreach ($checks as $check) {
@@ -162,6 +223,12 @@ final class RuntimeConfig
         }
 
         $level = (string) $this->get('logging.level', '');
+        if (!in_array($this->get('ip_keyword_block.sql_injection_mode'), ['block', 'monitor', 'off'], true)) {
+            $errors[] = 'Invalid ip_keyword_block.sql_injection_mode';
+        }
+        if (!in_array($this->get('injection_risk.mode'), ['block', 'log', 'off'], true)) {
+            $errors[] = 'Invalid injection_risk.mode';
+        }
         if (!in_array($level, ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'], true)) {
             $errors[] = 'Invalid log level: ' . $level;
         }
@@ -192,6 +259,9 @@ final class RuntimeConfig
     private function getDefaultConfig(): array
     {
         return [
+            'profile' => 'balanced',
+            'manifest_path' => PathManifest::DEFAULT_MANIFEST_PATH,
+            'route_schema' => ['mode' => 'monitor', 'strict_inputs' => false, 'allow' => [], 'exempt' => []],
             'exempt_paths' => Defaults::EXEMPT_PATHS,
             'rate_limit_per_minute' => 60,
             'keyword_detection_threshold' => 5,
@@ -199,16 +269,21 @@ final class RuntimeConfig
             'ai_anomaly_threshold' => 0.65,
             'header_min_score' => 3,
             'required_headers' => ['HTTP_USER_AGENT', 'HTTP_ACCEPT'],
-            'blocked_ips_path' => dirname(__DIR__, 2) . '/resources/blocked_ips.json',
-            'keyword_store_path' => dirname(__DIR__, 2) . '/resources/dynamic_keywords.json',
+            'blocked_ips_path' => Paths::resource('blocked_ips.json'),
+            'keyword_store_path' => Paths::resource('dynamic_keywords.json'),
             'storage' => [
                 'backend' => 'memory',
                 'file_path' => 'aiwaf_data.json',
+                'db_path' => '',
+                'db_dsn' => '',
+                'data_dir' => StorageSchema::DEFAULT_DATA_DIR,
             ],
             'header_validation' => [
                 'enabled' => true,
                 'block_suspicious' => true,
                 'quality_threshold' => 3,
+                'max_header_bytes' => 32768,
+                'max_user_agent_length' => 500,
                 'exempt_paths' => ['/health', '/healthz', '/status', '/ping', '/metrics', '/favicon.ico', '/robots.txt'],
                 'custom_suspicious_patterns' => [],
                 'custom_legitimate_patterns' => [],
@@ -220,8 +295,10 @@ final class RuntimeConfig
                 'max_requests' => 20,
                 'window_seconds' => 10,
                 'flood_threshold' => 40,
+                'key_mode' => 'ip_path',
+                'soft_block_blocklist' => false,
                 'exempt_ips' => [],
-                'db_path' => dirname(__DIR__, 2) . '/resources/rate_limit.sqlite',
+                'db_path' => Paths::resource('rate_limit.sqlite'),
                 'redis' => [
                     'host' => '127.0.0.1',
                     'port' => 6379,
@@ -232,13 +309,22 @@ final class RuntimeConfig
             ],
             'ip_keyword_block' => [
                 'enabled' => true,
+                'sql_injection_mode' => 'block',
+                'payload_max_bytes' => 65536,
+                'keyword_learning_enabled' => true,
                 'malicious_keywords' => [
-                    '.env', '.git', '.bak', 'shell', 'filemanager',
+                    '.php', 'xmlrpc', 'wp-', '.env', '.git', '.bak', 'shell', 'filemanager',
                 ],
+            ],
+            'injection_risk' => [
+                'mode' => 'block',
             ],
             'honeypot' => [
                 'enabled' => true,
                 'min_form_time' => 1.0,
+                'max_page_time' => 240,
+                'state_dir' => Paths::resource('honeypot_timing'),
+                'backend' => 'file',
             ],
             'geo_block' => [
                 'enabled' => false,
@@ -250,6 +336,15 @@ final class RuntimeConfig
             ],
             'uuid_tamper' => [
                 'enabled' => true,
+                'score_enabled' => true,
+                'window_seconds' => 60,
+                'block_threshold' => 5,
+            ],
+            'websocket' => [
+                'allowed_origins' => [],
+                'max_connections_per_ip' => 0,
+                'max_messages' => 0,
+                'message_window_seconds' => 10.0,
             ],
             'logging_middleware' => [
                 'enabled' => true,
@@ -261,6 +356,7 @@ final class RuntimeConfig
                 'permanent_block_threshold' => 5,
                 'auto_unblock_enabled' => true,
                 'cleanup_interval' => 3600,
+                'reputation_enabled' => true,
             ],
             'exemptions' => [
                 'private_ips_exempted' => true,
@@ -277,6 +373,7 @@ final class RuntimeConfig
                 'log_blocked_requests' => true,
                 'log_suspicious_requests' => true,
                 'max_header_length' => 8192,
+                'max_body_bytes' => 1048576,
                 'max_user_agent_length' => 512,
             ],
             'logging' => [
@@ -290,6 +387,10 @@ final class RuntimeConfig
 
     private function parseEnvValue(string $value, string $type)
     {
+        if ($type === 'json') {
+            $decoded = json_decode($value, true);
+            return is_array($decoded) ? $decoded : [];
+        }
         if ($type === 'bool') {
             return in_array(strtolower($value), ['true', '1', 'yes', 'on'], true);
         }

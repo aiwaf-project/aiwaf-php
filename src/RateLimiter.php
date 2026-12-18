@@ -27,14 +27,17 @@ class RateLimiter
 
     public static function check(string $ip, ?int $maxRequests = null, ?int $windowSeconds = null): bool
     {
+        $max = $maxRequests !== null ? max(1, $maxRequests) : Config::$rateLimitPerMinute;
+        return self::count($ip, $windowSeconds) > $max;
+    }
+
+    public static function count(string $key, ?int $windowSeconds = null): int
+    {
         if (self::$driver === null) {
             self::$driver = new InMemoryDriver();
         }
 
         $window = $windowSeconds !== null ? max(1, $windowSeconds) : self::DEFAULT_WINDOW;
-        $max = $maxRequests !== null ? max(1, $maxRequests) : Config::$rateLimitPerMinute;
-
-        $count = self::$driver->increment($ip, $window);
-        return $count > $max;
+        return self::$driver->increment($key, $window);
     }
 }

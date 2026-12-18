@@ -34,6 +34,10 @@ final class HeaderValidation
      */
     public static function validate(array $server, $requiredHeaders = ['HTTP_USER_AGENT', 'HTTP_ACCEPT'], int $minScore = 3, ?string $method = null, array $options = []): ?string
     {
+        $maxHeaderBytes = isset($options['max_header_bytes']) ? max(1, (int) $options['max_header_bytes']) : self::MAX_HEADER_BYTES;
+        $maxHeaderCount = isset($options['max_header_count']) ? max(1, (int) $options['max_header_count']) : self::MAX_HEADER_COUNT;
+        $maxUserAgentLength = isset($options['max_user_agent_length']) ? max(1, (int) $options['max_user_agent_length']) : self::MAX_USER_AGENT_LENGTH;
+        $maxAcceptLength = isset($options['max_accept_length']) ? max(1, (int) $options['max_accept_length']) : self::MAX_ACCEPT_LENGTH;
         $totalBytes = 0;
         $headerCount = 0;
 
@@ -49,23 +53,23 @@ final class HeaderValidation
             $valueStr = is_scalar($value) ? (string) $value : json_encode($value);
             $totalBytes += strlen($key) + strlen((string) $valueStr);
 
-            if ($totalBytes > self::MAX_HEADER_BYTES) {
-                return 'Header bytes exceed ' . self::MAX_HEADER_BYTES;
+            if ($totalBytes > $maxHeaderBytes) {
+                return 'Header bytes exceed ' . $maxHeaderBytes;
             }
         }
 
-        if ($headerCount > self::MAX_HEADER_COUNT) {
-            return 'Header count exceeds ' . self::MAX_HEADER_COUNT;
+        if ($headerCount > $maxHeaderCount) {
+            return 'Header count exceeds ' . $maxHeaderCount;
         }
 
         $userAgent = isset($server['HTTP_USER_AGENT']) ? (string) $server['HTTP_USER_AGENT'] : '';
         $accept = isset($server['HTTP_ACCEPT']) ? (string) $server['HTTP_ACCEPT'] : '';
 
-        if ($userAgent !== '' && strlen($userAgent) > self::MAX_USER_AGENT_LENGTH) {
-            return 'User-Agent longer than ' . self::MAX_USER_AGENT_LENGTH . ' chars';
+        if ($userAgent !== '' && strlen($userAgent) > $maxUserAgentLength) {
+            return 'User-Agent longer than ' . $maxUserAgentLength . ' chars';
         }
-        if ($accept !== '' && strlen($accept) > self::MAX_ACCEPT_LENGTH) {
-            return 'Accept header longer than ' . self::MAX_ACCEPT_LENGTH . ' chars';
+        if ($accept !== '' && strlen($accept) > $maxAcceptLength) {
+            return 'Accept header longer than ' . $maxAcceptLength . ' chars';
         }
 
         $resolvedRequiredHeaders = self::resolveRequiredHeaders($requiredHeaders, $method ?? (string) ($server['REQUEST_METHOD'] ?? ''));
@@ -102,30 +106,54 @@ final class HeaderValidation
             return 'Suspicious user agent: Too short';
         }
 
-        if (($server['SERVER_PROTOCOL'] ?? '') === 'HTTP/2' && stripos($userAgent, 'mozilla/4.0') !== false) {
-            return 'Suspicious headers: HTTP/2 with old browser user agent';
+        if (!empty($resolvedRequiredHeaders)) {
+            if (isset($options['suspicious_combinations']) && is_array($options['suspicious_combinations'])) {
+                foreach ($options['suspicious_combinations'] as $combo) {
+                    if (!is_array($combo) || !isset($combo['condition']) || !is_callable($combo['condition'])) {
+                        continue;
+                    }
+                    $reason = (string) ($combo['reason'] ?? 'Suspicious header combination');
+                    if ($reason === 'User-Agent present but no Accept header' && !in_array('HTTP_ACCEPT', $resolvedRequiredHeaders, true)) {
+                        continue;
+                    }
+                    try {
+                        if ($combo['condition']($server)) {
+                            return 'Suspicious headers: ' . $reason;
+                        }
+                    } catch (\Throwable $e) {
+                        continue;
+                    }
+                }
+            } else {
+                if (strpos((string) ($server['SERVER_PROTOCOL'] ?? ''), 'HTTP/2') === 0 && stripos($userAgent, 'mozilla/4.0') !== false) {
+                    return 'Suspicious headers: HTTP/2 with old browser user agent';
+                }
+
+                if ($userAgent !== '' && $accept === '' && in_array('HTTP_ACCEPT', $resolvedRequiredHeaders, true)) {
+                    return 'Suspicious headers: User-Agent present but no Accept header';
+                }
+
+                if ($accept === '*/*' && (!isset($server['HTTP_ACCEPT_LANGUAGE']) && !isset($server['HTTP_ACCEPT_ENCODING']))) {
+                    return 'Suspicious headers: Generic Accept header without language/encoding';
+                }
+
+                if ($userAgent !== ''
+                    && empty($server['HTTP_ACCEPT_LANGUAGE'])
+                    && empty($server['HTTP_ACCEPT_ENCODING'])
+                    && empty($server['HTTP_CONNECTION'])) {
+                    return 'Suspicious headers: Missing all browser-standard headers';
+                }
+
+                if (($server['SERVER_PROTOCOL'] ?? '') === 'HTTP/1.0' && stripos($userAgent, 'chrome') !== false) {
+                    return 'Suspicious headers: Modern browser with HTTP/1.0';
+                }
+            }
         }
 
-        if ($userAgent !== '' && $accept === '' && in_array('HTTP_ACCEPT', $resolvedRequiredHeaders, true)) {
-            return 'Suspicious headers: User-Agent present but no Accept header';
-        }
-
-        if ($accept === '*/*' && (!isset($server['HTTP_ACCEPT_LANGUAGE']) && !isset($server['HTTP_ACCEPT_ENCODING']))) {
-            return 'Suspicious headers: Generic Accept header without language/encoding';
-        }
-
-        if ($userAgent !== ''
-            && empty($server['HTTP_ACCEPT_LANGUAGE'])
-            && empty($server['HTTP_ACCEPT_ENCODING'])
-            && empty($server['HTTP_CONNECTION'])) {
-            return 'Suspicious headers: Missing all browser-standard headers';
-        }
-
-        if (($server['SERVER_PROTOCOL'] ?? '') === 'HTTP/1.0' && stripos($userAgent, 'chrome') !== false) {
-            return 'Suspicious headers: Modern browser with HTTP/1.0';
-        }
-
-        $score = self::calculateQualityScore($server);
+        $browserHeaders = isset($options['browser_headers']) && is_array($options['browser_headers'])
+            ? $options['browser_headers']
+            : self::BROWSER_HEADERS;
+        $score = self::calculateQualityScore($server, $browserHeaders);
         if (!empty($resolvedRequiredHeaders) && $score < $minScore) {
             return 'Low header quality score: ' . $score;
         }
@@ -167,7 +195,7 @@ final class HeaderValidation
         return ['HTTP_USER_AGENT', 'HTTP_ACCEPT'];
     }
 
-    private static function calculateQualityScore(array $server): int
+    private static function calculateQualityScore(array $server, array $browserHeaders = self::BROWSER_HEADERS): int
     {
         $score = 0;
 
@@ -178,7 +206,7 @@ final class HeaderValidation
             $score += 2;
         }
 
-        foreach (self::BROWSER_HEADERS as $header) {
+        foreach ($browserHeaders as $header) {
             if (!empty($server[$header])) {
                 $score++;
             }
@@ -206,7 +234,17 @@ final class HeaderValidation
      */
     private static function buildSuspiciousPatterns(array $options): array
     {
-        $patterns = self::SUSPICIOUS_UA_PATTERNS;
+        $patterns = [];
+        if (isset($options['suspicious_user_agents']) && is_array($options['suspicious_user_agents'])) {
+            foreach ($options['suspicious_user_agents'] as $pattern) {
+                $compiled = self::compilePattern($pattern);
+                if ($compiled !== null) {
+                    $patterns[] = $compiled;
+                }
+            }
+        } else {
+            $patterns = self::SUSPICIOUS_UA_PATTERNS;
+        }
         $custom = $options['custom_suspicious_patterns'] ?? [];
         if (!is_array($custom)) {
             return $patterns;
@@ -228,7 +266,17 @@ final class HeaderValidation
      */
     private static function buildLegitimatePatterns(array $options): array
     {
-        $patterns = self::LEGITIMATE_BOTS;
+        $patterns = [];
+        if (isset($options['legitimate_bots']) && is_array($options['legitimate_bots'])) {
+            foreach ($options['legitimate_bots'] as $pattern) {
+                $compiled = self::compilePattern($pattern);
+                if ($compiled !== null) {
+                    $patterns[] = $compiled;
+                }
+            }
+        } else {
+            $patterns = self::LEGITIMATE_BOTS;
+        }
         $custom = $options['custom_legitimate_patterns'] ?? [];
         if (!is_array($custom)) {
             return $patterns;

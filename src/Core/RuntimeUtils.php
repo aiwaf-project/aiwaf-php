@@ -54,36 +54,9 @@ final class RuntimeUtils
         return false;
     }
 
-    public static function getIpFromHeaders(array $server): string
+    public static function getIpFromHeaders(array $server, $trustedProxies = null): string
     {
-        $clientIp = isset($server['REMOTE_ADDR']) ? trim((string) $server['REMOTE_ADDR']) : '';
-        if ($clientIp !== '' && self::isValidIp($clientIp) && !self::isProxyLikeIp($clientIp)) {
-            return $clientIp;
-        }
-
-        $headerCandidates = [
-            'HTTP_X_FORWARDED_FOR',
-            'HTTP_X_REAL_IP',
-            'HTTP_X_CLIENT_IP',
-            'HTTP_CF_CONNECTING_IP',
-            'HTTP_FORWARDED_FOR',
-            'HTTP_FORWARDED',
-            'HTTP_CLIENT_IP',
-        ];
-
-        foreach ($headerCandidates as $header) {
-            if (!isset($server[$header]) || $server[$header] === '') {
-                continue;
-            }
-
-            $parts = explode(',', (string) $server[$header]);
-            $candidate = trim($parts[0]);
-            if (self::isValidIp($candidate)) {
-                return $candidate;
-            }
-        }
-
-        return $clientIp !== '' ? $clientIp : '0.0.0.0';
+        return TrustedProxy::resolve($server, $trustedProxies);
     }
 
     public static function isProxyLikeIp(string $ip): bool

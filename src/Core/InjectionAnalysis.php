@@ -1,0 +1,1185 @@
+<?php
+
+declare(strict_types=1);
+
+namespace AIWAF\Core;
+
+use PhpParser\Node;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitorAbstract;
+use PhpParser\Parser;
+use PhpParser\ParserFactory;
+
+/**
+ * Static PHP source analyzer tracing request inputs to injection sinks and input schemas.
+ * Mirrors Python's aiwaf.core.injection_analysis.
+ */
+final class InjectionAnalysis
+{
+    public const SCHEMA_VERSION = '1.0';
+    private const MAX_FILE_BYTES = 2097152;
+    private const SKIPPED_DIRS = [
+        '.git', '.hg', '.venv', 'vendor', 'node_modules', 'storage', 'bootstrap', 'cache', 'var', 'build', 'dist',
+    ];
+
+    public const SANITIZER_SINKS = [
+        'intval' => ['*'],
+        'floatval' => ['*'],
+        'boolval' => ['*'],
+        'abs' => ['*'],
+        'strlen' => ['*'],
+        'count' => ['*'],
+        'htmlspecialchars' => ['xss'],
+        'htmlentities' => ['xss'],
+        'strip_tags' => ['xss'],
+        'e' => ['xss'],
+        'esc_html' => ['xss'],
+        'esc_attr' => ['xss'],
+        'basename' => ['path'],
+        'escapeshellarg' => ['command'],
+        'escapeshellcmd' => ['command'],
+        'preg_quote' => ['redos'],
+        'ldap_escape' => ['ldap'],
+        'urlencode' => ['header', 'redirect'],
+        'rawurlencode' => ['header', 'redirect'],
+    ];
+
+    /**
+     * @return array<string, mixed>
+     */
+    public static function analyzePath(string $path, bool $includeTests = false): array
+    {
+        if (!file_exists($path)) {
+            throw new \RuntimeException('Path not found: ' . $path);
+        }
+
+        $root = realpath($path) ?: $path;
+        $files = self::collectPhpFiles($root, $includeTests);
+        $parser = self::createParser();
+
+        $findings = [];
+        $inputs = [];
+        $errors = [];
+        $parsedFiles = [];
+
+        foreach ($files as $file) {
+            $size = @filesize($file);
+            if ($size !== false && $size > self::MAX_FILE_BYTES) {
+                $errors[] = ['file' => $file, 'error' => 'file_too_large'];
+                continue;
+            }
+            $code = @file_get_contents($file);
+            if ($code === false) {
+                $errors[] = ['file' => $file, 'error' => 'unreadable'];
+                continue;
+            }
+            try {
+                $stmts = $parser->parse($code);
+            } catch (\Throwable $e) {
+                $errors[] = ['file' => $file, 'error' => $e->getMessage()];
+                continue;
+            }
+            if (!is_array($stmts)) {
+                continue;
+            }
+
+            $parsedFiles[] = [
+                'file' => self::relativePath($root, $file),
+                'stmts' => $stmts,
+            ];
+        }
+
+        $projectIndex = ProjectIndex::build($parsedFiles);
+
+        foreach ($parsedFiles as $parsed) {
+            $result = self::analyzeAst($parsed['stmts'], $parsed['file'], $projectIndex);
+            foreach ($result['findings'] as $f) {
+                $findings[] = $f;
+            }
+            foreach ($result['inputs'] as $inp) {
+                $inputs[] = $inp;
+            }
+        }
+
+        return [
+            'schema_version' => self::SCHEMA_VERSION,
+            'root' => $root,
+            'files_scanned' => count($files),
+            'findings' => $findings,
+            'inputs' => $inputs,
+            'errors' => $errors,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $report
+     * @param array<string, mixed> $baseline
+     * @return array<string, mixed>
+     */
+    public static function applyBaseline(array $report, array $baseline): array
+    {
+        $seen = [];
+        foreach ((array) ($baseline['findings'] ?? []) as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $seen[self::findingKey($item)] = true;
+        }
+        $filtered = [];
+        foreach ((array) ($report['findings'] ?? []) as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            if (!isset($seen[self::findingKey($item)])) {
+                $filtered[] = $item;
+            }
+        }
+        $report['findings'] = $filtered;
+        return $report;
+    }
+
+    /**
+     * @param array<string, mixed> $report
+     */
+    public static function formatReport(array $report): string
+    {
+        $findings = (array) ($report['findings'] ?? []);
+        $lines = [
+            sprintf('AIWAF PHP Audit: scanned %d file(s), %d finding(s)', (int) ($report['files_scanned'] ?? 0), count($findings)),
+        ];
+        foreach ($findings as $f) {
+            $lines[] = sprintf(
+                '  [%s] %s:%d (%s) %s <- %s (%s)',
+                strtoupper((string) ($f['confidence'] ?? 'medium')),
+                (string) ($f['file'] ?? ''),
+                (int) ($f['line'] ?? 0),
+                (string) ($f['sink'] ?? ''),
+                (string) ($f['call'] ?? ''),
+                (string) ($f['source'] ?? ''),
+                (string) ($f['function'] ?? '')
+            );
+        }
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<string, mixed> $report
+     */
+    public static function toJson(array $report): string
+    {
+        return json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) ?: '{}';
+    }
+
+    /**
+     * @param array<string, mixed> $report
+     */
+    public static function toSarif(array $report): string
+    {
+        $rules = [];
+        $results = [];
+        foreach ((array) ($report['findings'] ?? []) as $f) {
+            $sink = (string) ($f['sink'] ?? 'unknown');
+            $ruleId = 'aiwaf.' . $sink;
+            if (!isset($rules[$ruleId])) {
+                $rules[$ruleId] = [
+                    'id' => $ruleId,
+                    'name' => 'AIWAF ' . strtoupper($sink) . ' Injection',
+                    'shortDescription' => ['text' => 'Untrusted request input reaches ' . $sink . ' sink'],
+                ];
+            }
+            $results[] = [
+                'ruleId' => $ruleId,
+                'level' => ($f['confidence'] ?? 'medium') === 'high' ? 'error' : 'warning',
+                'message' => [
+                    'text' => sprintf(
+                        'Input %s reaches %s (%s) in %s',
+                        (string) ($f['source'] ?? 'request'),
+                        $sink,
+                        (string) ($f['call'] ?? ''),
+                        (string) ($f['function'] ?? '<script>')
+                    ),
+                ],
+                'locations' => [[
+                    'physicalLocation' => [
+                        'artifactLocation' => ['uri' => str_replace('\\', '/', (string) ($f['file'] ?? ''))],
+                        'region' => ['startLine' => max(1, (int) ($f['line'] ?? 1))],
+                    ],
+                ]],
+            ];
+        }
+
+        $sarif = [
+            '$schema' => 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json',
+            'version' => '2.1.0',
+            'runs' => [[
+                'tool' => [
+                    'driver' => [
+                        'name' => 'aiwaf-php',
+                        'rules' => array_values($rules),
+                    ],
+                ],
+                'results' => $results,
+            ]],
+        ];
+        return json_encode($sarif, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) ?: '{}';
+    }
+
+    private static function createParser(): Parser
+    {
+        $factory = new ParserFactory();
+        if (method_exists($factory, 'createForNewestSupportedVersion')) {
+            return $factory->createForNewestSupportedVersion();
+        }
+        return $factory->create(ParserFactory::PREFER_PHP7);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function collectPhpFiles(string $root, bool $includeTests): array
+    {
+        if (is_file($root)) {
+            return substr(strtolower($root), -4) === '.php' ? [$root] : [];
+        }
+        $files = [];
+        $it = new \RecursiveIteratorIterator(
+            new \RecursiveCallbackFilterIterator(
+                new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+                static function (\SplFileInfo $current) use ($includeTests): bool {
+                    $name = $current->getFilename();
+                    if ($current->isDir()) {
+                        if (in_array($name, self::SKIPPED_DIRS, true)) {
+                            return false;
+                        }
+                        if (!$includeTests && in_array(strtolower($name), ['test', 'tests'], true)) {
+                            return false;
+                        }
+                        return true;
+                    }
+                    return substr(strtolower($name), -4) === '.php';
+                }
+            )
+        );
+        foreach ($it as $file) {
+            if ($file instanceof \SplFileInfo && $file->isFile()) {
+                $files[] = $file->getPathname();
+            }
+        }
+        sort($files);
+        return $files;
+    }
+
+    /**
+     * @param array<int, Node> $stmts
+     * @return array{findings:array<int, array<string, mixed>>, inputs:array<int, array<string, mixed>>}
+     */
+    private static function analyzeAst(array $stmts, string $file, ?ProjectIndex $project = null): array
+    {
+        $findings = [];
+        $inputs = [];
+
+        // Analyze top-level statements and every function / class method with cross-file project context.
+        $scopes = self::collectScopes($stmts, $project, $file);
+        foreach ($scopes as $scope) {
+            $analyzer = new ScopeAnalyzer(
+                $file,
+                $scope['name'],
+                $scope['params'],
+                $scope['stmts'],
+                $project,
+                $scope['class'] ?? null,
+                false
+            );
+            $res = $analyzer->run();
+            foreach ($res['findings'] as $f) {
+                $findings[] = $f;
+            }
+            if ($res['inputs'] !== null) {
+                $inputs[] = $res['inputs'];
+            }
+        }
+
+        return ['findings' => $findings, 'inputs' => $inputs];
+    }
+
+    /**
+     * @param array<int, Node> $stmts
+     * @return array<int, array{name:string, class:?string, params:array<int, Node\Param>, stmts:array<int, Node>}>
+     */
+    private static function collectScopes(array $stmts, ?ProjectIndex $project = null, string $file = ''): array
+    {
+        $scopes = [];
+        $topStmts = [];
+
+        $walk = static function (array $nodes, string $classPrefix, ?string $fqcn) use (&$walk, &$scopes, &$topStmts, $project, $file): void {
+            foreach ($nodes as $node) {
+                if ($node instanceof Node\Stmt\Namespace_) {
+                    $walk($node->stmts ?? [], $classPrefix, $fqcn);
+                } elseif ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_) {
+                    $clsName = $node->name ? $node->name->toString() : '<anonymous>';
+                    $resolvedFqcn = ($node instanceof Node\Stmt\Class_ && $project !== null && $file !== '' && $node->name)
+                        ? $project->resolveClassName($node->name->toString(), $file)
+                        : $clsName;
+                    $walk($node->stmts, $clsName, $resolvedFqcn);
+                } elseif ($node instanceof Node\Stmt\ClassMethod) {
+                    $scopes[] = [
+                        'name' => ($classPrefix !== '' ? $classPrefix . '::' : '') . $node->name->toString(),
+                        'class' => $fqcn,
+                        'params' => $node->params,
+                        'stmts' => $node->stmts ?? [],
+                    ];
+                } elseif ($node instanceof Node\Stmt\Function_) {
+                    $scopes[] = [
+                        'name' => $node->name->toString(),
+                        'class' => null,
+                        'params' => $node->params,
+                        'stmts' => $node->stmts,
+                    ];
+                } elseif ($classPrefix === '') {
+                    $topStmts[] = $node;
+                }
+            }
+        };
+
+        $walk($stmts, '', null);
+        if ($topStmts !== []) {
+            array_unshift($scopes, [
+                'name' => '<script>',
+                'class' => null,
+                'params' => [],
+                'stmts' => $topStmts,
+            ]);
+        }
+        return $scopes;
+    }
+
+    private static function findingKey(array $item): string
+    {
+        return implode('|', [
+            (string) ($item['file'] ?? ''),
+            (string) ($item['function'] ?? ''),
+            (string) ($item['sink'] ?? ''),
+            (string) ($item['call'] ?? ''),
+            (string) ($item['source'] ?? ''),
+        ]);
+    }
+
+    private static function relativePath(string $root, string $file): string
+    {
+        if (is_file($root)) {
+            return basename($file);
+        }
+        $prefix = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        if (strpos($file, $prefix) === 0) {
+            return substr($file, strlen($prefix));
+        }
+        return $file;
+    }
+}
+
+/**
+ * @internal
+ */
+final class ScopeAnalyzer
+{
+    private string $file;
+    private string $function;
+    /** @var array<int, Node\Param> */
+    private array $params;
+    /** @var array<int, Node> */
+    private array $stmts;
+
+    /** @var array<string, array{source:string, safe_for:array<int, string>}> */
+    private array $taint = [];
+    /** @var array<string, array<string, mixed>> */
+    private array $findings = [];
+    /** @var array<string, string> */
+    private array $inputTypes = [];
+    /** @var array<string, array<string, string>> */
+    private array $locationTypes = ['query' => [], 'body' => []];
+    /** @var array<string, array<int, string>> */
+    private array $nestedKeys = [];
+    /** @var array<int, array{code:string, detail:string}> */
+    private array $incomplete = [];
+
+    private ?ProjectIndex $project;
+    private ?string $currentClass;
+    private bool $summaryMode;
+    /** @var array<string, string> var => resolved class FQCN */
+    private array $varClasses = [];
+    /** @var array<int, string> param var names treated as Request objects */
+    private array $requestVarNames = ['request', 'req'];
+    /** @var array<string, string> active FormRequest field => kind */
+    private array $formRequestFields = [];
+    /** @var array<int, array{sink:string, call:string, param_index:int}> */
+    private array $paramSinkHits = [];
+    /** @var array<int, int> */
+    private array $returnParams = [];
+    private bool $returnsRequestTaint = false;
+
+    /**
+     * @param array<int, Node\Param> $params
+     * @param array<int, Node> $stmts
+     */
+    public function __construct(
+        string $file,
+        string $function,
+        array $params,
+        array $stmts,
+        ?ProjectIndex $project = null,
+        ?string $currentClass = null,
+        bool $summaryMode = false
+    ) {
+        $this->file = $file;
+        $this->function = $function;
+        $this->params = $params;
+        $this->stmts = $stmts;
+        $this->project = $project;
+        $this->currentClass = $currentClass;
+        $this->summaryMode = $summaryMode;
+    }
+
+    /**
+     * Compute inter-procedural helper summary (param->sink edges, return taint, inputs).
+     *
+     * @return array<string, mixed>
+     */
+    public function summarize(): array
+    {
+        foreach ($this->params as $idx => $param) {
+            if (!$param->var instanceof Node\Expr\Variable || !is_string($param->var->name)) {
+                continue;
+            }
+            $name = $param->var->name;
+            $typeRaw = $param->type instanceof Node\Name ? $param->type->toString() : ($param->type instanceof Node\Identifier ? $param->type->toString() : '');
+            $typeShort = $param->type instanceof Node\Name ? strtolower($param->type->getLast()) : strtolower($typeRaw);
+            if ($typeRaw !== '' && $this->project !== null && strpos($typeShort, 'request') === false) {
+                $this->varClasses[$name] = $this->project->resolveClassName($typeRaw, $this->file);
+            }
+            if (in_array($name, ['request', 'req'], true) || in_array($typeShort, ['request', 'httprequest'], true)) {
+                $this->requestVarNames[] = $name;
+                continue;
+            }
+            $kind = self::phpTypeToInputKind($typeShort);
+            if ($kind === 'text') {
+                $this->taint[$name] = [
+                    'source' => '__param_' . $idx . '__',
+                    'safe_for' => [],
+                    'param_index' => $idx,
+                ];
+            }
+        }
+
+        $this->walkStatements($this->stmts);
+
+        $paramSinks = [];
+        foreach ($this->paramSinkHits as $hit) {
+            $paramSinks[$hit['param_index']][] = [
+                'sink' => $hit['sink'],
+                'call' => $hit['call'],
+            ];
+        }
+
+        return [
+            'param_sinks' => $paramSinks,
+            'return_params' => array_values(array_unique($this->returnParams)),
+            'returns_taint' => $this->returnsRequestTaint,
+            'inputs' => $this->inputTypes,
+            'location_types' => $this->locationTypes,
+            'nested_keys' => $this->nestedKeys,
+        ];
+    }
+
+    /**
+     * @return array{findings:array<int, array<string, mixed>>, inputs:?array<string, mixed>}
+     */
+    public function run(): array
+    {
+        foreach ($this->params as $param) {
+            if (!$param->var instanceof Node\Expr\Variable || !is_string($param->var->name)) {
+                continue;
+            }
+            $name = $param->var->name;
+            $typeName = $param->type instanceof Node\Identifier ? strtolower($param->type->toString()) : '';
+            $typeRaw = $param->type instanceof Node\Name ? $param->type->toString() : $typeName;
+            $short = $param->type instanceof Node\Name ? strtolower($param->type->getLast()) : $typeName;
+
+            if ($this->project !== null && $typeRaw !== '') {
+                $formRules = $this->project->getFormRequestSchema($typeRaw, $this->file);
+                if ($formRules !== null) {
+                    $this->requestVarNames[] = $name;
+                    $this->applyFormRequestSchema($formRules);
+                    continue;
+                }
+                if (strpos($short, 'request') === false) {
+                    $this->varClasses[$name] = $this->project->resolveClassName($typeRaw, $this->file);
+                }
+            }
+
+            if (in_array($name, ['request', 'req'], true) || in_array($short, ['request', 'httprequest'], true)) {
+                $this->requestVarNames[] = $name;
+                continue;
+            }
+            $kind = self::phpTypeToInputKind($typeName);
+            if ($this->function !== '<script>') {
+                $this->mergeInput($name, $kind);
+            }
+            if ($kind === 'text') {
+                $this->taint[$name] = ['source' => 'route parameter ' . $name, 'safe_for' => []];
+            }
+        }
+
+        $this->walkStatements($this->stmts);
+
+        $inputsSummary = null;
+        if ($this->inputTypes !== [] || $this->incomplete !== []) {
+            $inputsSummary = [
+                'file' => $this->file,
+                'function' => $this->function,
+                'inputs' => $this->inputTypes,
+                'inputs_complete' => $this->incomplete === [],
+                'inputs_incomplete' => $this->incomplete,
+                'inputs_types_by_location' => $this->locationTypes,
+                'inputs_nested' => $this->nestedKeys,
+            ];
+        }
+
+        return [
+            'findings' => array_values($this->findings),
+            'inputs' => $inputsSummary,
+        ];
+    }
+
+    /**
+     * @param array<int, Node> $stmts
+     */
+    private function walkStatements(array $stmts): void
+    {
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof Node\Stmt\Expression) {
+                $this->inspectExpr($stmt->expr);
+            } elseif ($stmt instanceof Node\Stmt\Echo_) {
+                foreach ($stmt->exprs as $expr) {
+                    $this->recordIfTainted('xss', 'echo', $expr, $stmt->getStartLine());
+                }
+            } elseif ($stmt instanceof Node\Stmt\Return_ && $stmt->expr !== null) {
+                if ($this->summaryMode) {
+                    $retTaint = $this->exprTaint($stmt->expr);
+                    if ($retTaint !== null) {
+                        if (isset($retTaint['param_index'])) {
+                            $this->returnParams[] = (int) $retTaint['param_index'];
+                        } else {
+                            $this->returnsRequestTaint = true;
+                        }
+                    }
+                }
+                $this->inspectExpr($stmt->expr);
+            } elseif ($stmt instanceof Node\Stmt\If_) {
+                $this->inspectExpr($stmt->cond);
+                $this->walkStatements($stmt->stmts);
+                foreach ($stmt->elseifs as $elseif) {
+                    $this->inspectExpr($elseif->cond);
+                    $this->walkStatements($elseif->stmts);
+                }
+                if ($stmt->else !== null) {
+                    $this->walkStatements($stmt->else->stmts);
+                }
+            } elseif ($stmt instanceof Node\Stmt\Foreach_) {
+                $this->inspectExpr($stmt->expr);
+                $this->walkStatements($stmt->stmts);
+            } elseif ($stmt instanceof Node\Stmt\For_) {
+                $this->walkStatements($stmt->stmts);
+            } elseif ($stmt instanceof Node\Stmt\While_) {
+                $this->inspectExpr($stmt->cond);
+                $this->walkStatements($stmt->stmts);
+            } elseif ($stmt instanceof Node\Stmt\TryCatch) {
+                $this->walkStatements($stmt->stmts);
+                foreach ($stmt->catches as $catch) {
+                    $this->walkStatements($catch->stmts);
+                }
+                if ($stmt->finally !== null) {
+                    $this->walkStatements($stmt->finally->stmts);
+                }
+            }
+        }
+    }
+
+    private function inspectExpr(Node $expr): void
+    {
+        if ($expr instanceof Node\Expr\Assign && $expr->var instanceof Node\Expr\Variable && is_string($expr->var->name)) {
+            $varName = $expr->var->name;
+            if ($expr->expr instanceof Node\Expr\New_ && $expr->expr->class instanceof Node\Name && $this->project !== null) {
+                $this->varClasses[$varName] = $this->project->resolveClassName($expr->expr->class->toString(), $this->file);
+            }
+            $taint = $this->exprTaint($expr->expr);
+            if ($taint !== null) {
+                $this->taint[$varName] = $taint;
+            } else {
+                unset($this->taint[$varName]);
+            }
+            $this->inspectExpr($expr->expr);
+            return;
+        }
+        if ($expr instanceof Node\Expr\AssignOp && $expr->var instanceof Node\Expr\Variable && is_string($expr->var->name)) {
+            $rhs = $this->exprTaint($expr->expr);
+            if ($rhs !== null) {
+                $this->taint[$expr->var->name] = $rhs;
+            }
+            $this->inspectExpr($expr->expr);
+            return;
+        }
+        if ($expr instanceof Node\Expr\Print_) {
+            $this->recordIfTainted('xss', 'print', $expr->expr, $expr->getStartLine());
+        } elseif ($expr instanceof Node\Expr\Eval_) {
+            $this->recordIfTainted('code', 'eval', $expr->expr, $expr->getStartLine());
+        } elseif ($expr instanceof Node\Expr\ShellExec) {
+            foreach ($expr->parts as $part) {
+                if ($part instanceof Node\Expr) {
+                    $this->recordIfTainted('command', 'shell_exec', $part, $expr->getStartLine());
+                }
+            }
+        } elseif ($expr instanceof Node\Expr\Include_) {
+            $this->recordIfTainted('path', 'include', $expr->expr, $expr->getStartLine());
+        } elseif ($expr instanceof Node\Expr\FuncCall) {
+            $this->inspectFuncCall($expr);
+        } elseif ($expr instanceof Node\Expr\MethodCall) {
+            $this->inspectMethodCall($expr);
+        } elseif ($expr instanceof Node\Expr\StaticCall) {
+            $this->inspectStaticCall($expr);
+        }
+
+        // Also record any direct input accesses inside sub-expressions (if not already handled by Assign).
+        if (!$expr instanceof Node\Expr\Assign) {
+            $this->exprTaint($expr);
+        }
+        foreach ($expr->getSubNodeNames() as $subName) {
+            $sub = $expr->$subName;
+            if ($sub instanceof Node\Expr) {
+                $this->inspectSubExprCalls($sub);
+            } elseif (is_array($sub)) {
+                foreach ($sub as $item) {
+                    if ($item instanceof Node\Arg) {
+                        $this->inspectSubExprCalls($item->value);
+                    } elseif ($item instanceof Node\Expr) {
+                        $this->inspectSubExprCalls($item);
+                    }
+                }
+            }
+        }
+    }
+
+    private function inspectSubExprCalls(Node\Expr $expr): void
+    {
+        if ($expr instanceof Node\Expr\FuncCall) {
+            $this->inspectFuncCall($expr);
+        } elseif ($expr instanceof Node\Expr\MethodCall) {
+            $this->inspectMethodCall($expr);
+        } elseif ($expr instanceof Node\Expr\StaticCall) {
+            $this->inspectStaticCall($expr);
+        }
+    }
+
+    private function inspectFuncCall(Node\Expr\FuncCall $call): void
+    {
+        $name = $call->name instanceof Node\Name ? strtolower($call->name->toString()) : '';
+        if ($name === '') {
+            return;
+        }
+        $args = $call->getArgs();
+        $line = $call->getStartLine();
+
+        $funcSinks = [
+            'exec' => ['command', 0],
+            'shell_exec' => ['command', 0],
+            'system' => ['command', 0],
+            'passthru' => ['command', 0],
+            'proc_open' => ['command', 0],
+            'popen' => ['command', 0],
+            'unserialize' => ['deserialization', 0],
+            'mysqli_query' => ['sql', 1],
+            'pg_query' => ['sql', 1],
+            'fopen' => ['path', 0],
+            'readfile' => ['path', 0],
+            'unlink' => ['path', 0],
+            'include' => ['path', 0],
+            'copy' => ['path', 0],
+            'rename' => ['path', 0],
+            'move_uploaded_file' => ['path', 1],
+            'curl_init' => ['ssrf', 0],
+            'ldap_search' => ['ldap', 2],
+            'preg_match' => ['redos', 0],
+            'preg_replace' => ['redos', 0],
+            'simplexml_load_string' => ['xxe', 0],
+        ];
+
+        if ($name === 'file_get_contents' && isset($args[0])) {
+            $taint = $this->exprTaint($args[0]->value);
+            if ($taint !== null) {
+                $sink = strpos($taint['source'], 'url') !== false ? 'ssrf' : 'path';
+                $this->recordFinding($sink, $name, $taint, $line);
+            }
+        } elseif ($name === 'header' && isset($args[0])) {
+            $this->recordIfTainted('redirect', 'header', $args[0]->value, $line);
+        } elseif ($name === 'curl_setopt' && isset($args[2])) {
+            $this->recordIfTainted('ssrf', 'curl_setopt', $args[2]->value, $line);
+        } elseif (isset($funcSinks[$name])) {
+            [$sink, $argIdx] = $funcSinks[$name];
+            if (isset($args[$argIdx])) {
+                $this->recordIfTainted($sink, $name, $args[$argIdx]->value, $line);
+            }
+        } elseif ($this->project !== null) {
+            $rawName = $call->name->toString();
+            $resolved = $this->project->resolveFunctionName($rawName, $this->file);
+            $summary = $this->project->funcSummaries[$resolved] ?? null;
+            if ($summary !== null) {
+                $this->applySummaryCallSinks($summary, $rawName, $args, $line);
+            }
+        }
+    }
+
+    private function inspectMethodCall(Node\Expr\MethodCall $call): void
+    {
+        $method = $call->name instanceof Node\Identifier ? strtolower($call->name->toString()) : '';
+        $args = $call->getArgs();
+        $line = $call->getStartLine();
+
+        // Capture Laravel $request->validate(['qty' => 'integer', ...]) schema rules!
+        if ($method === 'validate' && isset($args[0]) && $args[0]->value instanceof Node\Expr\Array_) {
+            $this->extractValidationRules($args[0]->value);
+            return;
+        }
+
+        if (in_array($method, ['query', 'exec', 'select', 'statement', 'whereraw', 'orderbyraw', 'selectraw', 'havingraw'], true)) {
+            if (isset($args[0])) {
+                $this->recordIfTainted('sql', '->' . $method, $args[0]->value, $line);
+            }
+        } elseif ($method === 'loadxml' && isset($args[0])) {
+            $this->recordIfTainted('xxe', '->loadXML', $args[0]->value, $line);
+        } elseif (in_array($method, ['evaluate'], true) && isset($args[0])) {
+            $this->recordIfTainted('xpath', '->' . $method, $args[0]->value, $line);
+        } elseif ($this->project !== null && $method !== '') {
+            $targetClass = $this->resolveCallTargetClass($call->var);
+            if ($targetClass !== null) {
+                $summary = $this->project->findMethodSummary($targetClass, $method);
+                if ($summary !== null) {
+                    $this->applySummaryCallSinks($summary, '->' . $call->name->toString(), $args, $line);
+                }
+            }
+        }
+    }
+
+    private function inspectStaticCall(Node\Expr\StaticCall $call): void
+    {
+        $cls = $call->class instanceof Node\Name ? strtolower($call->class->getLast()) : '';
+        $method = $call->name instanceof Node\Identifier ? strtolower($call->name->toString()) : '';
+        $args = $call->getArgs();
+        $line = $call->getStartLine();
+
+        if ($cls === 'db' && in_array($method, ['raw', 'select', 'statement', 'unprepared'], true) && isset($args[0])) {
+            $this->recordIfTainted('sql', 'DB::' . $method, $args[0]->value, $line);
+        } elseif ($cls === 'http' && in_array($method, ['get', 'post', 'put', 'delete', 'request'], true) && isset($args[0])) {
+            $this->recordIfTainted('ssrf', 'Http::' . $method, $args[0]->value, $line);
+        } elseif ($this->project !== null && $call->class instanceof Node\Name && $method !== '') {
+            $rawCls = $call->class->toString();
+            $targetClass = $this->resolveStaticTargetClass($rawCls);
+            if ($targetClass !== null) {
+                $summary = $this->project->findMethodSummary($targetClass, $method);
+                if ($summary !== null) {
+                    $this->applySummaryCallSinks($summary, $rawCls . '::' . $method, $args, $line);
+                }
+            }
+        }
+    }
+
+    /**
+     * @return array{source:string, safe_for:array<int, string>}|null
+     */
+    private function exprTaint(Node\Expr $expr, ?string $castKind = null): ?array
+    {
+        // Casts (int), (float), (bool) sanitize all injection sinks.
+        if ($expr instanceof Node\Expr\Cast\Int_ || $expr instanceof Node\Expr\Cast\Double || $expr instanceof Node\Expr\Cast\Bool_) {
+            $kind = $expr instanceof Node\Expr\Cast\Int_ ? 'int' : ($expr instanceof Node\Expr\Cast\Double ? 'float' : 'bool');
+            $this->exprTaint($expr->expr, $kind);
+            return null;
+        }
+        if ($expr instanceof Node\Expr\Cast\String_) {
+            return $this->exprTaint($expr->expr, $castKind);
+        }
+
+        if ($expr instanceof Node\Expr\Variable && is_string($expr->name)) {
+            $var = $expr->name;
+            if (in_array($var, ['_GET', '_POST', '_REQUEST', '_COOKIE'], true)) {
+                $this->incomplete[] = ['code' => 'container_whole', 'detail' => '$' . $var];
+                return ['source' => '$' . $var, 'safe_for' => []];
+            }
+            return $this->taint[$var] ?? null;
+        }
+
+        // $_GET['q'], $_POST['q'], $_REQUEST['q'], $_SERVER['HTTP_...']
+        if ($expr instanceof Node\Expr\ArrayDimFetch) {
+            if ($expr->var instanceof Node\Expr\Variable && is_string($expr->var->name)) {
+                $arr = $expr->var->name;
+                if (in_array($arr, ['_GET', '_POST', '_REQUEST', '_COOKIE', '_SERVER'], true)) {
+                    if ($expr->dim instanceof Node\Scalar\String_) {
+                        $key = $expr->dim->value;
+                        if ($arr === '_SERVER' && strpos($key, 'HTTP_') !== 0 && $key !== 'QUERY_STRING') {
+                            return null;
+                        }
+                        if ($arr !== '_SERVER' && $arr !== '_COOKIE') {
+                            $loc = $arr === '_GET' ? 'query' : ($arr === '_POST' ? 'body' : null);
+                            $this->recordInputRead($key, $castKind ?? 'text', $loc);
+                        }
+                        return ['source' => '$' . $arr . "['" . $key . "']", 'safe_for' => []];
+                    }
+                    $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$' . $arr];
+                    return ['source' => '$' . $arr, 'safe_for' => []];
+                }
+            }
+            // Nested array access like $_POST['user']['role'] or $data['user']['role']
+            $base = $this->exprTaint($expr->var);
+            if ($base !== null) {
+                if ($expr->dim instanceof Node\Scalar\String_
+                    && preg_match('/\[\'([^\']+)\'\]$/', $base['source'], $m) === 1) {
+                    $top = $m[1];
+                    $this->nestedKeys[$top] = array_values(array_unique(array_merge($this->nestedKeys[$top] ?? [], [$expr->dim->value])));
+                }
+                return $base;
+            }
+            return null;
+        }
+
+        // $request->input('q'), $request->query('q'), $request->post('q'), $request->get('q')
+        if ($expr instanceof Node\Expr\MethodCall && $expr->name instanceof Node\Identifier) {
+            $method = strtolower($expr->name->toString());
+            $args = $expr->getArgs();
+            if ($this->isRequestObject($expr->var) && in_array($method, ['input', 'query', 'post', 'get', 'integer', 'float', 'boolean', 'string', 'header', 'cookie', 'getcontent'], true)) {
+                if ($method === 'getcontent') {
+                    $this->incomplete[] = ['code' => 'raw_body', 'detail' => 'getContent'];
+                    return ['source' => '$request->getContent()', 'safe_for' => []];
+                }
+                if (!isset($args[0])) {
+                    return null;
+                }
+                if ($args[0]->value instanceof Node\Scalar\String_) {
+                    $key = $args[0]->value->value;
+                    $kind = $method === 'integer' ? 'int' : ($method === 'float' ? 'float' : ($method === 'boolean' ? 'bool' : 'text'));
+                    $loc = $method === 'query' ? 'query' : ($method === 'post' ? 'body' : null);
+                    if ($method !== 'header' && $method !== 'cookie') {
+                        $effectiveKind = ($kind === 'text' && isset($this->formRequestFields[$key]))
+                            ? $this->formRequestFields[$key]
+                            : $kind;
+                        $this->recordInputRead($key, $effectiveKind, $loc);
+                        if (in_array($effectiveKind, ['int', 'float', 'bool'], true)) {
+                            return null;
+                        }
+                    }
+                    if ($kind !== 'text') {
+                        return null;
+                    }
+                    return ['source' => '$request->' . $method . "['" . $key . "']", 'safe_for' => []];
+                }
+                $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request->' . $method];
+                return ['source' => '$request->' . $method, 'safe_for' => []];
+            }
+            if ($expr->var instanceof Node\Expr\PropertyFetch
+                && $expr->var->name instanceof Node\Identifier
+                && in_array(strtolower($expr->var->name->toString()), ['query', 'request', 'attributes'], true)
+                && $method === 'get'
+                && isset($args[0]) && $args[0]->value instanceof Node\Scalar\String_) {
+                $bag = strtolower($expr->var->name->toString());
+                $key = $args[0]->value->value;
+                $loc = $bag === 'query' ? 'query' : ($bag === 'request' ? 'body' : null);
+                $this->recordInputRead($key, 'text', $loc);
+                return ['source' => '$request->' . $bag . "['" . $key . "']", 'safe_for' => []];
+            }
+            if ($this->project !== null && $method !== '') {
+                $targetClass = $this->resolveCallTargetClass($expr->var);
+                if ($targetClass !== null) {
+                    $summary = $this->project->findMethodSummary($targetClass, $method);
+                    if ($summary !== null) {
+                        $t = $this->taintFromSummaryCall($summary, '->' . $expr->name->toString() . '()', $args);
+                        if ($t !== null) {
+                            return $t;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($expr instanceof Node\Expr\StaticCall && $this->project !== null && $expr->class instanceof Node\Name && $expr->name instanceof Node\Identifier) {
+            $rawCls = $expr->class->toString();
+            $m = strtolower($expr->name->toString());
+            $targetClass = $this->resolveStaticTargetClass($rawCls);
+            if ($targetClass !== null) {
+                $summary = $this->project->findMethodSummary($targetClass, $m);
+                if ($summary !== null) {
+                    $t = $this->taintFromSummaryCall($summary, $rawCls . '::' . $m . '()', $expr->getArgs());
+                    if ($t !== null) {
+                        return $t;
+                    }
+                }
+            }
+        }
+
+        if ($expr instanceof Node\Expr\FuncCall && $expr->name instanceof Node\Name) {
+            $fname = strtolower($expr->name->toString());
+            $args = $expr->getArgs();
+            if ($this->project !== null) {
+                $resolvedFn = $this->project->resolveFunctionName($expr->name->toString(), $this->file);
+                $summary = $this->project->funcSummaries[$resolvedFn] ?? null;
+                if ($summary !== null) {
+                    $t = $this->taintFromSummaryCall($summary, $expr->name->toString() . '()', $args);
+                    if ($t !== null) {
+                        return $t;
+                    }
+                }
+            }
+            if ($fname === 'file_get_contents' && isset($args[0]) && $args[0]->value instanceof Node\Scalar\String_
+                && strtolower($args[0]->value->value) === 'php://input') {
+                $this->incomplete[] = ['code' => 'raw_body', 'detail' => 'php://input'];
+                return ['source' => 'php://input', 'safe_for' => []];
+            }
+            if (isset(InjectionAnalysis::SANITIZER_SINKS[$fname]) && isset($args[0])) {
+                $safe = InjectionAnalysis::SANITIZER_SINKS[$fname];
+                if (in_array('*', $safe, true)) {
+                    $kind = $fname === 'intval' ? 'int' : ($fname === 'floatval' ? 'float' : ($fname === 'boolval' ? 'bool' : null));
+                    $this->exprTaint($args[0]->value, $kind);
+                    return null;
+                }
+                $inner = $this->exprTaint($args[0]->value);
+                if ($inner === null) {
+                    return null;
+                }
+                $inner['safe_for'] = array_values(array_unique(array_merge($inner['safe_for'], $safe)));
+                return $inner;
+            }
+            // Any other function wrapping tainted args propagates taint.
+            foreach ($args as $arg) {
+                $inner = $this->exprTaint($arg->value);
+                if ($inner !== null) {
+                    return $inner;
+                }
+            }
+        }
+
+        if ($expr instanceof Node\Expr\BinaryOp\Concat) {
+            return $this->exprTaint($expr->left) ?? $this->exprTaint($expr->right);
+        }
+
+        if ($expr instanceof Node\Scalar\InterpolatedString) {
+            foreach ($expr->parts as $part) {
+                if ($part instanceof Node\Expr) {
+                    $t = $this->exprTaint($part);
+                    if ($t !== null) {
+                        return $t;
+                    }
+                }
+            }
+        }
+
+        if ($expr instanceof Node\Expr\Ternary) {
+            return ($expr->if !== null ? $this->exprTaint($expr->if) : $this->exprTaint($expr->cond))
+                ?? $this->exprTaint($expr->else);
+        }
+
+        if ($expr instanceof Node\Expr\BinaryOp\Coalesce) {
+            return $this->exprTaint($expr->left) ?? $this->exprTaint($expr->right);
+        }
+
+        return null;
+    }
+
+    private function recordIfTainted(string $sink, string $call, Node\Expr $expr, int $line): void
+    {
+        $taint = $this->exprTaint($expr);
+        if ($taint === null) {
+            return;
+        }
+        $this->recordFinding($sink, $call, $taint, $line);
+    }
+
+    private function recordFinding(string $sink, string $call, array $taint, int $line): void
+    {
+        if (in_array($sink, $taint['safe_for'], true) || in_array('*', $taint['safe_for'], true)) {
+            return;
+        }
+        if ($this->summaryMode && isset($taint['param_index'])) {
+            $this->paramSinkHits[] = [
+                'sink' => $sink,
+                'call' => $call,
+                'param_index' => (int) $taint['param_index'],
+            ];
+            return;
+        }
+        $key = $line . '|' . $sink . '|' . $call . '|' . $taint['source'];
+        $this->findings[$key] = [
+            'file' => $this->file,
+            'line' => $line,
+            'function' => $this->function,
+            'sink' => $sink,
+            'call' => $call,
+            'source' => $taint['source'],
+            'confidence' => strpos($taint['source'], '[') !== false ? 'high' : 'medium',
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $summary
+     * @param array<int, Node\Arg> $args
+     */
+    private function applySummaryCallSinks(array $summary, string $callLabel, array $args, int $line): void
+    {
+        foreach ($summary['inputs'] ?? [] as $inpName => $inpKind) {
+            $this->mergeInput((string) $inpName, (string) $inpKind);
+        }
+        foreach ($summary['param_sinks'] ?? [] as $paramIdx => $sinks) {
+            if (!isset($args[(int) $paramIdx])) {
+                continue;
+            }
+            foreach ($sinks as $edge) {
+                $this->recordIfTainted((string) $edge['sink'], $callLabel . ' -> ' . (string) $edge['call'], $args[(int) $paramIdx]->value, $line);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $summary
+     * @param array<int, Node\Arg> $args
+     * @return array{source:string, safe_for:array<int, string>, param_index?:int}|null
+     */
+    private function taintFromSummaryCall(array $summary, string $callLabel, array $args): ?array
+    {
+        foreach ($summary['inputs'] ?? [] as $inpName => $inpKind) {
+            $this->mergeInput((string) $inpName, (string) $inpKind);
+        }
+        foreach ($summary['return_params'] ?? [] as $idx) {
+            if (isset($args[(int) $idx])) {
+                $argTaint = $this->exprTaint($args[(int) $idx]->value);
+                if ($argTaint !== null) {
+                    return $argTaint;
+                }
+            }
+        }
+        if (!empty($summary['returns_taint'])) {
+            return ['source' => $callLabel, 'safe_for' => []];
+        }
+        return null;
+    }
+
+    private function resolveCallTargetClass(Node\Expr $var): ?string
+    {
+        if ($var instanceof Node\Expr\Variable && is_string($var->name)) {
+            if ($var->name === 'this') {
+                return $this->currentClass;
+            }
+            return $this->varClasses[$var->name] ?? null;
+        }
+        return null;
+    }
+
+    private function resolveStaticTargetClass(string $rawClass): ?string
+    {
+        $lower = strtolower($rawClass);
+        if ($lower === 'self' || $lower === 'static') {
+            return $this->currentClass;
+        }
+        if ($lower === 'parent' && $this->project !== null && $this->currentClass !== null) {
+            $meta = $this->project->classes[strtolower($this->currentClass)] ?? null;
+            if ($meta !== null && ($meta['extends'] ?? null) !== null) {
+                return $this->project->resolveClassName((string) $meta['extends'], (string) $meta['file']);
+            }
+            return null;
+        }
+        return $this->project !== null ? $this->project->resolveClassName($rawClass, $this->file) : null;
+    }
+
+    /**
+     * @param array<string, string> $rules
+     */
+    private function applyFormRequestSchema(array $rules): void
+    {
+        foreach ($rules as $field => $kind) {
+            $this->formRequestFields[$field] = $kind;
+            if (strpos($field, '.') !== false) {
+                $parts = explode('.', $field);
+                $top = $parts[0];
+                $sub = implode('.', array_slice($parts, 1));
+                $this->nestedKeys[$top] = array_values(array_unique(array_merge($this->nestedKeys[$top] ?? [], [$sub])));
+                $this->mergeInput($top, 'text');
+            } else {
+                $this->mergeInput($field, $kind);
+            }
+        }
+    }
+
+    private function recordInputRead(string $name, string $kind, ?string $location): void
+    {
+        $this->mergeInput($name, $kind);
+        if ($location === 'query' || $location === 'body') {
+            $existing = $this->locationTypes[$location][$name] ?? $kind;
+            $this->locationTypes[$location][$name] = $existing === $kind ? $kind : 'text';
+        }
+    }
+
+    private function mergeInput(string $name, string $kind): void
+    {
+        $existing = $this->inputTypes[$name] ?? $kind;
+        $this->inputTypes[$name] = $existing === $kind ? $kind : 'text';
+    }
+
+    private function extractValidationRules(Node\Expr\Array_ $rules): void
+    {
+        foreach ($rules->items as $item) {
+            if ($item === null || !$item->key instanceof Node\Scalar\String_) {
+                continue;
+            }
+            $field = $item->key->value;
+            $ruleText = '';
+            if ($item->value instanceof Node\Scalar\String_) {
+                $ruleText = strtolower($item->value->value);
+            } elseif ($item->value instanceof Node\Expr\Array_) {
+                $parts = [];
+                foreach ($item->value->items as $sub) {
+                    if ($sub !== null && $sub->value instanceof Node\Scalar\String_) {
+                        $parts[] = strtolower($sub->value->value);
+                    }
+                }
+                $ruleText = implode('|', $parts);
+            }
+            $kind = 'text';
+            if (preg_match('/\b(int|integer)\b/', $ruleText) === 1) {
+                $kind = 'int';
+            } elseif (preg_match('/\b(numeric|decimal)\b/', $ruleText) === 1) {
+                $kind = 'float';
+            } elseif (preg_match('/\b(bool|boolean)\b/', $ruleText) === 1) {
+                $kind = 'bool';
+            } elseif (preg_match('/\buuid\b/', $ruleText) === 1) {
+                $kind = 'uuid';
+            }
+            $this->mergeInput($field, $kind);
+        }
+    }
+
+    private function isRequestObject(Node\Expr $var): bool
+    {
+        if ($var instanceof Node\Expr\Variable && is_string($var->name)) {
+            return in_array($var->name, $this->requestVarNames, true)
+                || in_array(strtolower($var->name), ['request', 'req'], true);
+        }
+        return false;
+    }
+
+    private static function phpTypeToInputKind(string $type): string
+    {
+        if ($type === 'int') {
+            return 'int';
+        }
+        if ($type === 'float') {
+            return 'float';
+        }
+        if ($type === 'bool') {
+            return 'bool';
+        }
+        return 'text';
+    }
+}

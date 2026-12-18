@@ -2,17 +2,73 @@
 
 namespace AIWAF\Frameworks\Laravel;
 
+use AIWAF\Config;
+use AIWAF\Core\RuntimeConfig;
+use AIWAF\Core\StorageBackend;
 use Illuminate\Support\ServiceProvider;
 
 class AiwafServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        // Register bindings if any
+        $configPath = __DIR__ . '/config/aiwaf.php';
+        if (file_exists($configPath) && method_exists($this, 'mergeConfigFrom')) {
+            $this->mergeConfigFrom($configPath, 'aiwaf');
+        }
+
+        if ($this->app !== null && method_exists($this->app, 'singleton')) {
+            $this->app->singleton(RuntimeConfig::class, static function (): RuntimeConfig {
+                return Config::toRuntimeConfig();
+            });
+            $this->app->singleton(StorageBackend::class, static function ($app): StorageBackend {
+                return StorageBackend::fromRuntimeConfig($app->make(RuntimeConfig::class));
+            });
+        }
     }
 
     public function boot(): void
     {
-        // Can be used to publish aiwaf configuration or resources
+        $configPath = __DIR__ . '/config/aiwaf.php';
+        if ($this->app !== null && method_exists($this->app, 'bound') && $this->app->bound('router')) {
+            $router = $this->app->make('router');
+            if (is_object($router) && method_exists($router, 'aliasMiddleware')) {
+                $router->aliasMiddleware('aiwaf', AiwafMiddleware::class);
+            }
+        }
+
+        $isConsole = $this->app !== null && method_exists($this->app, 'runningInConsole')
+            ? (bool) $this->app->runningInConsole()
+            : PHP_SAPI === 'cli';
+
+        if ($isConsole) {
+            if (file_exists($configPath) && method_exists($this, 'publishes')) {
+                $target = ($this->app !== null && method_exists($this->app, 'configPath'))
+                    ? $this->app->configPath('aiwaf.php')
+                    : getcwd() . '/config/aiwaf.php';
+                $this->publishes([$configPath => $target], 'aiwaf-config');
+            }
+
+            if (method_exists($this, 'commands')) {
+                $this->commands([
+                    Console\AiwafAuditCommand::class,
+                    Console\AiwafDiagnoseCommand::class,
+                    Console\AiwafTrainCommand::class,
+                    Console\AiwafInitCommand::class,
+                ]);
+            }
+        }
+    }
+
+    /**
+     * @return array<int, class-string>
+     */
+    public function getArtisanCommandClasses(): array
+    {
+        return [
+            Console\AiwafAuditCommand::class,
+            Console\AiwafDiagnoseCommand::class,
+            Console\AiwafTrainCommand::class,
+            Console\AiwafInitCommand::class,
+        ];
     }
 }

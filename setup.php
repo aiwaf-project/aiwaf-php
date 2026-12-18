@@ -1,10 +1,18 @@
 <?php
-$resourcesPath = __DIR__ . '/resources';
+// Creates AIWAF's runtime folder and an empty blocklist (see AIWAF\Core\Paths for where that is).
+foreach ([__DIR__ . '/vendor/autoload.php', __DIR__ . '/../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require_once $autoload;
+        break;
+    }
+}
+
+$resourcesPath = \AIWAF\Core\Paths::resourceDir();
 $blockedIpsFile = $resourcesPath . '/blocked_ips.json';
 
-if (!file_exists($resourcesPath)) {
-    mkdir($resourcesPath, 0777, true);
-    echo "Created resources folder.\n";
+if (!is_dir($resourcesPath)) {
+    mkdir($resourcesPath, 0775, true);
+    echo "Created $resourcesPath.\n";
 }
 
 if (!file_exists($blockedIpsFile)) {

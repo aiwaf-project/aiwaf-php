@@ -2,9 +2,7 @@
 namespace AIWAF;
 
 use AIWAF\Adapters\ApcuAdapter;
-use AIWAF\Adapters\DbAdapter;
 use AIWAF\Adapters\InMemoryAdapter;
-use AIWAF\Adapters\RedisAdapter;
 use AIWAF\Core\Constants;
 use AIWAF\Core\Exemptions;
 use AIWAF\Core\GeoIP;
@@ -34,6 +32,36 @@ class AIWAF
      */
     private static array $lastTrainingTelemetry = [];
     private static bool $rateLimiterConfigured = false;
+    private static bool $monitorMode = false;
+    private static bool $shutdownRegistered = false;
+
+    /** @var array<string, mixed> */
+    private static array $requestContext = [];
+
+    /**
+     * Begin request lifecycle tracking manually (used by Laravel/Symfony adapters and tests).
+     *
+     * @param array<string, mixed> $context
+     */
+    public static function beginRequest(array $context = []): void
+    {
+        self::$requestContext = array_merge([
+            'start_time' => microtime(true),
+            'ip' => Utils::getClientIp(),
+            'path' => Utils::getRequestPath(),
+            'method' => strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
+            'uuid' => self::extractUuidCandidate(Utils::getRequestPath(), $_GET),
+            'path_known' => false,
+            'exempt' => false,
+            'response_recorded' => false,
+        ], $context);
+    }
+
+    public static function resetRequestState(): void
+    {
+        self::$requestContext = [];
+        \AIWAF\Core\StorageBackend::setActiveConfig(null);
+    }
 
     /**
      * Register a framework-specific path resolver used during training parity.
@@ -64,12 +92,49 @@ class AIWAF
         return self::$lastTrainingTelemetry;
     }
 
-    public static function protect()
+    public static function protect(bool $authenticated = false, ?array $routeMethods = null, array $routeOptions = [])
     {
         $runtimeConfig = Config::toRuntimeConfig();
-        self::configureRateLimiter($runtimeConfig);
+        \AIWAF\Core\StorageBackend::setActiveConfig($runtimeConfig);
+
+        $profile = (string) $runtimeConfig->get('profile', 'balanced');
+        if (!in_array($profile, ['balanced', 'strict', 'monitor'], true)) {
+            throw new \InvalidArgumentException('AIWAF_PROFILE must be one of balanced, strict, monitor');
+        }
+        self::$monitorMode = $profile === 'monitor';
         $ip = Utils::getClientIp();
         $path = Utils::getRequestPath();
+        $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        $startTime = (self::$requestContext['start_time'] ?? null) !== null
+            ? (float) self::$requestContext['start_time']
+            : microtime(true);
+
+        $uuidCandidate = self::extractUuidCandidate($path, $_GET);
+        self::$requestContext = [
+            'start_time' => $startTime,
+            'ip' => $ip,
+            'path' => $path,
+            'method' => $method,
+            'uuid' => $uuidCandidate,
+            'path_known' => false,
+            'exempt' => false,
+            'runtime_config' => $runtimeConfig,
+            'response_recorded' => false,
+            'user_agent' => (string) ($_SERVER['HTTP_USER_AGENT'] ?? '-'),
+            'referer' => (string) ($_SERVER['HTTP_REFERER'] ?? '-'),
+        ];
+
+        $registerShutdown = (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg')
+            || getenv('AIWAF_REGISTER_SHUTDOWN') === '1';
+        if ($registerShutdown && !self::$shutdownRegistered) {
+            self::$shutdownRegistered = true;
+            register_shutdown_function(static function (): void {
+                if (!(self::$requestContext['response_recorded'] ?? true)) {
+                    $status = http_response_code();
+                    self::recordResponse(is_int($status) && $status > 0 ? $status : 200);
+                }
+            });
+        }
 
         $headerValidationEnabled = (bool) $runtimeConfig->get('header_validation.enabled', true);
         $ipKeywordBlockEnabled = (bool) $runtimeConfig->get('ip_keyword_block.enabled', true);
@@ -79,143 +144,513 @@ class AIWAF
         $aiAnomalyEnabled = (bool) $runtimeConfig->get('ai_anomaly.enabled', true);
         $geoBlockEnabled = (bool) $runtimeConfig->get('geo_block.enabled', false);
 
-        if (Utils::isExemptPath($path, $runtimeConfig->get('exempt_paths', Config::$exemptPaths))) {
+        $routeExempt = !empty($routeOptions['exempt']);
+        $onlyMiddlewares = isset($routeOptions['only']) && is_array($routeOptions['only']) ? $routeOptions['only'] : null;
+        $exceptMiddlewares = isset($routeOptions['except']) && is_array($routeOptions['except']) ? $routeOptions['except'] : [];
+
+        if ($routeExempt || Utils::isExemptPath($path, $runtimeConfig->get('exempt_paths', Config::$exemptPaths))) {
+            self::$requestContext['exempt'] = true;
             return;
         }
 
-        $ipExempt = self::isIpExempt($ip, $runtimeConfig);
+        $shouldRun = static function (string $name) use ($path, $runtimeConfig, $onlyMiddlewares, $exceptMiddlewares): bool {
+            if ($onlyMiddlewares !== null && !in_array($name, $onlyMiddlewares, true)) {
+                return false;
+            }
+            if (in_array($name, $exceptMiddlewares, true)) {
+                return false;
+            }
+            return self::shouldApplyMiddlewareForPath($path, $name, $runtimeConfig);
+        };
 
-        if (!$ipExempt) {
-            $methodDecision = \AIWAF\Core\MethodValidation::evaluateMethodPolicy(
-                $_SERVER['REQUEST_METHOD'] ?? 'GET',
-                $path,
-                false,
-                true,
-                true
-            );
-            if ($methodDecision->action === \AIWAF\Core\MethodDecision::ACTION_BLOCK) {
-                IPBlocker::blockIp($ip);
-                Utils::log("Method Validation Blocked: $ip (" . $methodDecision->reason . ")");
-                \AIWAF\Core\BlockResponses::sendBlockedResponse($methodDecision->message, $methodDecision->statusCode);
+        $maxBodyBytes = (int) $runtimeConfig->get('security.max_body_bytes', 1048576);
+        $contentLength = $_SERVER['CONTENT_LENGTH'] ?? null;
+        if ($maxBodyBytes > 0 && $contentLength !== null && ctype_digit((string) $contentLength)
+            && (float) $contentLength > $maxBodyBytes) {
+            self::deny($ip, 'Request body too large', 413, false);
+        }
+        if ($maxBodyBytes > 0 && ($contentLength === null || !ctype_digit((string) $contentLength))
+            && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+            $bodyStream = fopen('php://input', 'rb');
+            $bodyTooLarge = false;
+            if ($bodyStream === false) {
+                self::unavailable('Body size check failed: cannot open the request body');
+            } else {
+                try {
+                    $bodyTooLarge = \AIWAF\Core\BodySizePolicy::exceeds($bodyStream, $maxBodyBytes);
+                } catch (\Throwable $e) {
+                    self::unavailable('Body size check failed: ' . $e->getMessage());
+                } finally {
+                    fclose($bodyStream);
+                }
+            }
+            if ($bodyTooLarge) {
+                self::deny($ip, 'Request body too large', 413, false);
             }
         }
 
-        if ($headerValidationEnabled && self::shouldApplyMiddlewareForPath($path, 'header_validation', $runtimeConfig)) {
+        $ipExempt = self::isIpExempt($ip, $runtimeConfig);
+        $manifestPath = (string) $runtimeConfig->get('manifest_path', \AIWAF\Core\PathManifest::DEFAULT_MANIFEST_PATH);
+        $manifest = \AIWAF\Core\PathManifest::loadManifest($manifestPath);
+        $manifestRoutes = is_array($manifest['routes'] ?? null) ? $manifest['routes'] : [];
+
+        $schemaMode = strtolower((string) $runtimeConfig->get('route_schema.mode', 'monitor'));
+        $riskMode = strtolower((string) $runtimeConfig->get('injection_risk.mode', 'block'));
+        $sqlMode = strtolower((string) $runtimeConfig->get('ip_keyword_block.sql_injection_mode', 'block'));
+        $inspectionLimit = (int) $runtimeConfig->get('ip_keyword_block.payload_max_bytes', 65536);
+
+        $sqlActive = $sqlMode !== 'off' && $ipKeywordBlockEnabled && $shouldRun('ip_keyword_block');
+        $rawBody = null;
+        $unreadableBody = false;
+
+        if ($sqlActive || (!$ipExempt && ($schemaMode !== 'off' || $riskMode !== 'off') && $manifest !== null)) {
+            $contentType = strtolower(trim(explode(';', (string) ($_SERVER['CONTENT_TYPE'] ?? ''), 2)[0]));
+            $encoding = (string) ($_SERVER['HTTP_CONTENT_ENCODING'] ?? '');
+            $inspectableType = $contentType === 'application/json' || substr($contentType, -5) === '+json'
+                || $contentType === 'application/x-www-form-urlencoded' || $contentType === 'application/xml'
+                || $contentType === 'text/xml' || substr($contentType, -4) === '+xml'
+                || $contentType === 'multipart/form-data';
+            if ($_POST === [] && $inspectableType && !($contentType === 'multipart/form-data' && $_FILES !== [])) {
+                $stream = fopen('php://input', 'rb');
+                if ($stream !== false) {
+                    $rawBody = \AIWAF\Core\SqlInjectionPolicy::readBody($stream, $encoding, $inspectionLimit);
+                    fclose($stream);
+                    $unreadableBody = $rawBody === null;
+                } else {
+                    $unreadableBody = true;
+                }
+            }
+        }
+
+        $routeRisks = null;
+        if (!$ipExempt && $manifest !== null && ($schemaMode !== 'off' || $riskMode !== 'off')) {
+            $manifestForRisks = $manifest;
+            if ($schemaMode !== 'off' && (bool) $runtimeConfig->get('route_schema.strict_inputs', false)) {
+                $manifestForRisks['strict_inputs'] = [
+                    'allow' => (array) $runtimeConfig->get('route_schema.allow', []),
+                    'exempt' => (array) $runtimeConfig->get('route_schema.exempt', []),
+                ];
+            }
+            $routeRisks = new \AIWAF\Core\RouteRisks($manifestForRisks);
+        }
+
+        $queryStr = isset($_SERVER['QUERY_STRING']) ? (string) $_SERVER['QUERY_STRING'] : http_build_query($_GET);
+        $bodyForRisks = $rawBody ?? ($_POST !== [] ? http_build_query($_POST) : '');
+
+        if (!$ipExempt && $routeRisks !== null && !$routeRisks->isEmpty() && $riskMode !== 'off') {
+            $riskEvents = $routeRisks->inspect($path, $queryStr, $bodyForRisks);
+            if ($riskEvents !== []) {
+                foreach ($riskEvents as $ev) {
+                    Utils::log('Injection risk ' . $ev['rule'] . ' sink=' . $ev['sink'] . ' route=' . $ev['route']);
+                }
+                if ($riskMode === 'block') {
+                    self::deny($ip, $riskEvents[0]['rule'], 403, true, $runtimeConfig);
+                }
+            }
+        }
+
+        $sqlDetailed = null;
+        if ($sqlActive) {
+            if ($unreadableBody) {
+                $sqlDetailed = ['rule' => 'payload_inspection_limit', 'status' => 413, 'source' => 'payload'];
+            } else {
+                $sqlDetailed = \AIWAF\Core\SqlInjectionPolicy::inspectDetailed($_SERVER, $_GET, $_POST, $path, $inspectionLimit, $rawBody, $_FILES);
+            }
+        }
+
+        if (!$ipExempt && $routeRisks !== null && $routeRisks->hasInputs && $schemaMode !== 'off') {
+            $foundRule = ($sqlDetailed !== null && (int) $sqlDetailed['status'] === 403) ? $sqlDetailed['rule'] : null;
+            $foundSource = $sqlDetailed['source'] ?? 'payload';
+            $review = $routeRisks->reviewFoundMethod($method, $path, $queryStr, $bodyForRisks, $inspectionLimit, $foundRule, $foundSource);
+            if ($review !== null) {
+                $detail = $review['input'] ?? ($review['rule'] ?? '');
+                Utils::log('Route schema ' . $review['action'] . ' route=' . $review['route'] . ' detail=' . substr((string) $detail, 0, 64));
+                if ($schemaMode === 'enforce') {
+                    if ($review['action'] === 'mismatch') {
+                        self::deny($ip, 'schema_type_mismatch', 403, false, $runtimeConfig);
+                    } elseif ($review['action'] === 'unexpected') {
+                        self::deny($ip, 'schema_unexpected_input', 403, false, $runtimeConfig);
+                    } elseif ($review['action'] === 'relax') {
+                        $sqlDetailed = null;
+                    }
+                }
+            }
+        }
+
+        if ($sqlDetailed !== null) {
+            Utils::log('SQL inspection ' . $sqlDetailed['rule'] . ': ' . $ip);
+            if ($sqlMode === 'block' && !$ipExempt) {
+                self::deny($ip, $sqlDetailed['rule'], (int) $sqlDetailed['status'], false, $runtimeConfig);
+            }
+        }
+
+        if (!$ipExempt) {
+            $resolvedMethods = $routeMethods ?? ($manifestRoutes !== [] ? \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) : null);
+            if (is_array($resolvedMethods) && $resolvedMethods !== []) {
+                $acceptsGet = in_array('GET', $resolvedMethods, true);
+                $acceptsPost = in_array('POST', $resolvedMethods, true);
+                $acceptsMethod = in_array($method, $resolvedMethods, true);
+            } else {
+                $acceptsGet = false;
+                $acceptsPost = true;
+                $acceptsMethod = true;
+            }
+            $methodDecision = \AIWAF\Core\MethodValidation::evaluateMethodPolicy(
+                $method,
+                $path,
+                $acceptsGet,
+                $acceptsPost,
+                $acceptsMethod
+            );
+            if ($methodDecision->action === \AIWAF\Core\MethodDecision::ACTION_BLOCK) {
+                Utils::log("Method Validation Blocked: $ip (" . $methodDecision->reason . ")");
+                self::deny($ip, $methodDecision->message ?: 'Method validation', $methodDecision->statusCode, true, $runtimeConfig);
+            }
+        }
+
+        $headerExemptPaths = (array) $runtimeConfig->get('header_validation.exempt_paths', []);
+        if ($headerValidationEnabled
+            && !Exemptions::isPathExempt($path, $headerExemptPaths, true, true)
+            && $shouldRun('header_validation')) {
             $headerValidationOptions = [
                 'trust_legitimate_bots' => (bool) $runtimeConfig->get('header_validation.trust_legitimate_bots', false),
                 'custom_suspicious_patterns' => (array) $runtimeConfig->get('header_validation.custom_suspicious_patterns', []),
                 'custom_legitimate_patterns' => (array) $runtimeConfig->get('header_validation.custom_legitimate_patterns', []),
+                'max_header_bytes' => (int) $runtimeConfig->get('header_validation.max_header_bytes', 32768),
+                'max_user_agent_length' => (int) $runtimeConfig->get('header_validation.max_user_agent_length', 500),
             ];
 
             $headerIssue = HeaderValidation::validate(
                 $_SERVER,
                 $runtimeConfig->get('required_headers', Config::REQUIRED_HEADERS),
                 (int) $runtimeConfig->get('header_validation.quality_threshold', (int) $runtimeConfig->get('header_min_score', Config::HEADER_MIN_SCORE)),
-                (string) ($_SERVER['REQUEST_METHOD'] ?? ''),
+                $method,
                 $headerValidationOptions
             );
             if ($headerIssue !== null) {
                 if ($ipExempt) {
                     Utils::log("Suspicious header profile detected but exempt IP skipped blocking: $ip ($headerIssue)");
+                } elseif ((bool) $runtimeConfig->get('header_validation.block_suspicious', true)) {
+                    Utils::log("Suspicious header profile blocked: $ip ($headerIssue)");
+                    self::deny($ip, $headerIssue, 403, true, $runtimeConfig);
+                } else {
+                    Utils::log("Suspicious header profile detected (block disabled): $ip ($headerIssue)");
                 }
-
-                if ((bool) $runtimeConfig->get('header_validation.block_suspicious', true)) {
-                    if (!$ipExempt) {
-                        IPBlocker::blockIp($ip);
-                        Utils::log("Suspicious header profile blocked: $ip ($headerIssue)");
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
-                    }
-                }
-
-                Utils::log("Suspicious header profile detected (block disabled): $ip ($headerIssue)");
             }
         }
 
-        if (!$ipExempt && $ipKeywordBlockEnabled && self::shouldApplyMiddlewareForPath($path, 'ip_keyword_block', $runtimeConfig)) {
+        $knownPaths = (array) $runtimeConfig->get('known_paths', Config::$knownPaths);
+        $pathKnown = self::pathExists($path, $knownPaths) || ($manifestRoutes !== [] && \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) !== null);
+        self::$requestContext['path_known'] = $pathKnown;
+
+        if (!$ipExempt && $ipKeywordBlockEnabled && $shouldRun('ip_keyword_block')) {
+            if (\AIWAF\Core\ProbePathPolicy::isProbe($path, $pathKnown)) {
+                self::deny($ip, 'Probe path', 403, true, $runtimeConfig);
+            }
             if (IPBlocker::isBlocked($ip)) {
                 Utils::log("Blocked IP tried to access: $ip");
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+                self::deny($ip, 'IP already blocklisted', 403, false, $runtimeConfig);
             }
         }
 
-        if (!$ipExempt && $geoBlockEnabled && self::shouldApplyMiddlewareForPath($path, 'geo_block', $runtimeConfig)) {
+        if (!$ipExempt && $geoBlockEnabled && $shouldRun('geo_block')) {
             $countryCode = GeoIP::lookupCountry($ip);
             if ($countryCode !== null && $countryCode !== '') {
-                $countryCode = strtoupper($countryCode);
-                $allowCountries = array_values(array_map('strtoupper', (array) $runtimeConfig->get('geo_block.allow_countries', [])));
-                $blockCountries = array_values(array_map('strtoupper', (array) $runtimeConfig->get('geo_block.block_countries', [])));
-
-                if ($allowCountries !== [] && !in_array($countryCode, $allowCountries, true)) {
-                    IPBlocker::blockIp($ip, 'Geo blocked (not in allowlist: ' . $countryCode . ')');
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
-                }
-
-                if ($blockCountries !== [] && in_array($countryCode, $blockCountries, true)) {
-                    IPBlocker::blockIp($ip, 'Geo blocked (blocked country: ' . $countryCode . ')');
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+                $dynamicCountries = \AIWAF\Core\StorageBackend::resolve($runtimeConfig)->readGeoBlockedCountries();
+                $geoDecision = \AIWAF\Core\GeoPolicy::evaluate(
+                    $countryCode,
+                    (array) $runtimeConfig->get('geo_block.allow_countries', []),
+                    (array) $runtimeConfig->get('geo_block.block_countries', []),
+                    $dynamicCountries
+                );
+                if ($geoDecision['should_block']) {
+                    self::deny($ip, $geoDecision['reason'], 403, true, $runtimeConfig);
                 }
             }
         }
 
-        $featureVector = self::extractRequestFeatures();
+        $recentWindow = (float) $runtimeConfig->get('ai_anomaly.recent_window_seconds', \AIWAF\Core\RequestHistory::DEFAULT_WINDOW_SECONDS);
+        $recentHistory = \AIWAF\Core\RequestHistory::get($ip, microtime(true), $recentWindow, $runtimeConfig);
+        $featureVector = self::extractRequestFeatures($pathKnown, $ip, $recentHistory);
         $iso = new IsolationForest();
-        $modelPath = dirname(__DIR__) . '/resources/forest_model.json';
+        $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
         $disableAi = filter_var(getenv('AIWAF_DISABLE_AI'), FILTER_VALIDATE_BOOLEAN);
         $anomalyThreshold = (float) $runtimeConfig->get('ai_anomaly_threshold', Config::$aiAnomalyThreshold);
 
-        if (!$ipExempt && $aiAnomalyEnabled && self::shouldApplyMiddlewareForPath($path, 'ai_anomaly', $runtimeConfig) && !$disableAi && file_exists($modelPath) && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
+        if (!$ipExempt && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi && file_exists($modelPath) && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
             $iso->loadModel($modelPath);
             $score = $iso->scoreSamples([$featureVector])[0];
 
             if ($score > $anomalyThreshold) {
                 if (self::shouldBlockAfterAnomalyPrediction($featureVector)) {
-                    IPBlocker::blockIp($ip);
-                    Utils::log("Anomaly detected and blocked: $ip with score $score");
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+                    $staticKeywords = ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'];
+                    $pathExistsFn = static function (string $candidatePath) use ($knownPaths, $manifestRoutes): bool {
+                        return self::pathExists($candidatePath, $knownPaths)
+                            || ($manifestRoutes !== [] && \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $candidatePath) !== null);
+                    };
+                    $isExemptFn = static function (string $candidatePath) use ($runtimeConfig): bool {
+                        return Utils::isExemptPath($candidatePath, $runtimeConfig->get('exempt_paths', Config::$exemptPaths));
+                    };
+                    $behaviorAnalysis = \AIWAF\Core\Anomaly::analyzeRecentBehavior($recentHistory, $staticKeywords, $pathExistsFn, $isExemptFn);
+                    if ($behaviorAnalysis === null || ($behaviorAnalysis['should_block'] ?? true)) {
+                        Utils::log("Anomaly detected and blocked: $ip with score $score");
+                        self::deny($ip, 'Anomaly detected', 403, true, $runtimeConfig);
+                    }
                 }
 
                 Utils::log("Anomaly score exceeded threshold but runtime guard skipped blocking: $ip with score $score");
             }
         }
 
-        if (!$ipExempt && $rateLimitingEnabled && self::shouldApplyMiddlewareForPath($path, 'rate_limit', $runtimeConfig)) {
+        if (!$ipExempt && $rateLimitingEnabled && $shouldRun('rate_limit')) {
+            self::configureRateLimiter($runtimeConfig);
             $maxRequests = (int) $runtimeConfig->get('rate_limiting.max_requests', Config::$rateLimitPerMinute);
             $windowSeconds = (int) $runtimeConfig->get('rate_limiting.window_seconds', 60);
-            if (RateLimiter::check($ip, $maxRequests, $windowSeconds)) {
-                IPBlocker::blockIp($ip);
-
-                \AIWAF\Core\BlockResponses::sendThrottleResponse();
+            $floodThreshold = (int) $runtimeConfig->get('rate_limiting.flood_threshold', 40);
+            // Path rules first, then the route's own #[AiwafRateLimit], which is more specific.
+            $rateOverrides = \AIWAF\Core\PathRulePolicy::rateOverrides($path, (array) $runtimeConfig->get('path_rules', []));
+            $maxRequests = max(1, (int) ($rateOverrides['MAX'] ?? $rateOverrides['max'] ?? $maxRequests));
+            $windowSeconds = max(1, (int) ($rateOverrides['WINDOW'] ?? $rateOverrides['window'] ?? $windowSeconds));
+            $floodThreshold = max(2, (int) ($rateOverrides['FLOOD'] ?? $rateOverrides['flood'] ?? $floodThreshold));
+            if (isset($routeOptions['rate_limit']) && is_array($routeOptions['rate_limit'])) {
+                if (isset($routeOptions['rate_limit']['max_requests'])) {
+                    $maxRequests = max(1, (int) $routeOptions['rate_limit']['max_requests']);
+                }
+                if (isset($routeOptions['rate_limit']['window_seconds'])) {
+                    $windowSeconds = max(1, (int) $routeOptions['rate_limit']['window_seconds']);
+                }
+                if (isset($routeOptions['rate_limit']['flood_threshold'])) {
+                    $floodThreshold = max(2, (int) $routeOptions['rate_limit']['flood_threshold']);
+                }
+            }
+            $keyMode = strtolower((string) $runtimeConfig->get('rate_limiting.key_mode', 'ip_path'));
+            $rateKey = \AIWAF\Core\RateLimitPolicy::key($ip, $path, $keyMode);
+            $rateCount = 0;
+            try {
+                $rateCount = RateLimiter::count($rateKey, $windowSeconds);
+            } catch (\Throwable $e) {
+                self::unavailable('Rate limiting check failed: ' . $e->getMessage());
+            }
+            $rateAction = \AIWAF\Core\RateLimitPolicy::action($rateCount, $maxRequests, $floodThreshold);
+            if ($rateAction === 'flood_block') {
+                self::deny($ip, 'Flood pattern', 403, true, $runtimeConfig);
+            }
+            if ($rateAction === 'throttle') {
+                self::deny($ip, 'Rate limit exceeded', 429,
+                    (bool) $runtimeConfig->get('rate_limiting.soft_block_blocklist', false), $runtimeConfig);
             }
         }
 
-        if (!$ipExempt && $ipKeywordBlockEnabled && self::shouldApplyMiddlewareForPath($path, 'ip_keyword_block', $runtimeConfig)) {
-            if (DynamicKeywordManager::detect($path) >= Config::$keywordDetectionThreshold) {
-                IPBlocker::blockIp($ip);
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+        if (!$ipExempt && $ipKeywordBlockEnabled && $shouldRun('ip_keyword_block')) {
+            $kwDecision = \AIWAF\Core\KeywordPolicy::evaluate([
+                'path' => $path,
+                'query_keys' => array_map('strval', array_keys($_GET)),
+                'path_exists' => $pathKnown,
+                'keyword_learning_enabled' => (bool) $runtimeConfig->get('ip_keyword_block.keyword_learning_enabled', true),
+                'static_keywords' => ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'],
+                'dynamic_keywords' => DynamicKeywordManager::getKeywords(),
+                'legitimate_keywords' => TrainingLogic::getDefaultLegitimateKeywords(),
+                'exempt_keywords' => [],
+                'safe_prefixes' => [],
+                'malicious_keywords' => (array) $runtimeConfig->get('ip_keyword_block.malicious_keywords', []),
+                'is_malicious_context' => static function (string $seg) use ($path): bool {
+                    return TrainingLogic::isMaliciousContext($path, $seg, '404', ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager']);
+                },
+            ]);
+            if ($kwDecision['learned_keywords'] !== []) {
+                DynamicKeywordManager::addKeywords($kwDecision['learned_keywords']);
+            }
+            if ($kwDecision['block_reason'] !== null) {
+                self::deny($ip, $kwDecision['block_reason'], 403, true, $runtimeConfig);
             }
         }
 
-        if (!$ipExempt && $uuidTamperEnabled && self::shouldApplyMiddlewareForPath($path, 'uuid_tamper', $runtimeConfig)) {
-            if (UUIDTamperProtector::isSuspicious($path)) {
-                IPBlocker::blockIp($ip);
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+        if (!$ipExempt && $uuidTamperEnabled && $shouldRun('uuid_tamper')) {
+            $uuidVal = $_GET['uuid'] ?? null;
+            if (\AIWAF\Core\UuidTamper::isMalformedUuid($uuidVal)) {
+                $uuidDecision = \AIWAF\Core\UuidTamper::recordUuidSignal($ip, 'malformed', null, [
+                    'enabled' => (bool) $runtimeConfig->get('uuid_tamper.score_enabled', true),
+                    'window_seconds' => (int) $runtimeConfig->get('uuid_tamper.window_seconds', 60),
+                    'block_threshold' => (int) $runtimeConfig->get('uuid_tamper.block_threshold', 5),
+                ]);
+                if ($uuidDecision['blocked']) {
+                    self::deny($ip, 'UUID tampering score=' . $uuidDecision['score'], 403, true, $runtimeConfig);
+                }
             }
         }
 
-        if (!$ipExempt && $honeypotEnabled && self::shouldApplyMiddlewareForPath($path, 'honeypot', $runtimeConfig)) {
+        $authenticatedSession = session_status() === PHP_SESSION_ACTIVE
+            && \AIWAF\Core\FormTiming::isAuthenticatedSession((array) ($_SESSION ?? []), session_id());
+        if (!$ipExempt && !$authenticated && !$authenticatedSession && $honeypotEnabled
+            && $shouldRun('honeypot')) {
+            $timingAction = null;
+            try {
+                $honeypotCache = self::resolveHoneypotCache($runtimeConfig);
+                $timing = new \AIWAF\Core\FormTiming(
+                    (string) $runtimeConfig->get('honeypot.state_dir', \AIWAF\Core\Paths::resource('honeypot_timing')),
+                    null,
+                    $honeypotCache
+                );
+                $timingAction = $timing->evaluate($ip, $method, $path,
+                    (float) $runtimeConfig->get('honeypot.min_form_time', 1.0),
+                    (float) $runtimeConfig->get('honeypot.max_page_time', 240.0));
+            } catch (\Throwable $e) {
+                self::unavailable('Form timing check failed: ' . $e->getMessage());
+            }
+            if ($timingAction === 'page_expired') {
+                self::deny($ip, 'Page expired', 409, false, $runtimeConfig);
+            }
+            if ($timingAction === 'block') {
+                self::deny($ip, 'Form submitted too quickly', 403, true, $runtimeConfig);
+            }
             if (isset($_POST) && HoneypotChecker::hasTriggered($_POST)) {
-                IPBlocker::blockIp($ip);
-
-                \AIWAF\Core\BlockResponses::sendBlockedResponse();
+                self::deny($ip, 'Honeypot triggered', 403, true, $runtimeConfig);
             }
         }
+    }
+
+    /**
+     * Record response metadata after downstream application completes:
+     * updates rolling per-IP history, applies post-response UuidTamper 404/<400 signals,
+     * and writes HTTP access log entries when logging_middleware is enabled.
+     */
+    public static function recordResponse(
+        int $statusCode,
+        ?float $responseTime = null,
+        ?string $ip = null,
+        ?string $path = null,
+        ?string $uuidVal = null,
+        int $bytes = 0
+    ): void {
+        $ctx = self::$requestContext;
+        $runtimeConfig = $ctx['runtime_config'] ?? Config::toRuntimeConfig();
+        \AIWAF\Core\StorageBackend::setActiveConfig($runtimeConfig);
+
+        $now = microtime(true);
+        $reqIp = $ip ?? (string) ($ctx['ip'] ?? Utils::getClientIp());
+        $reqPath = $path ?? (string) ($ctx['path'] ?? Utils::getRequestPath());
+        $reqMethod = (string) ($ctx['method'] ?? strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')));
+        $elapsed = $responseTime !== null
+            ? max(0.0, $responseTime)
+            : max(0.0, $now - (float) ($ctx['start_time'] ?? $now));
+        $exempt = (bool) ($ctx['exempt'] ?? false);
+
+        self::$requestContext['response_recorded'] = true;
+
+        $recentWindow = (float) $runtimeConfig->get('ai_anomaly.recent_window_seconds', \AIWAF\Core\RequestHistory::DEFAULT_WINDOW_SECONDS);
+        \AIWAF\Core\RequestHistory::record($reqIp, $reqPath, $statusCode, $elapsed, $now, $recentWindow, $runtimeConfig);
+
+        $uuidEnabled = (bool) $runtimeConfig->get('uuid_tamper.enabled', true);
+        if (!$exempt && $uuidEnabled && !self::isIpExempt($reqIp, $runtimeConfig) && self::shouldApplyMiddlewareForPath($reqPath, 'uuid_tamper', $runtimeConfig)) {
+            $candidate = $uuidVal ?? ($ctx['uuid'] ?? self::extractUuidCandidate($reqPath, $_GET));
+            if (is_string($candidate) && $candidate !== '' && \AIWAF\Core\UuidTamper::isValidUuid($candidate)) {
+                $uuidConfig = [
+                    'enabled' => (bool) $runtimeConfig->get('uuid_tamper.score_enabled', true),
+                    'window_seconds' => (int) $runtimeConfig->get('uuid_tamper.window_seconds', 60),
+                    'block_threshold' => (int) $runtimeConfig->get('uuid_tamper.block_threshold', 5),
+                ];
+                if ($statusCode === 404) {
+                    $decision = \AIWAF\Core\UuidTamper::recordUuidSignal($reqIp, 'not_found', $now, $uuidConfig);
+                    if (!empty($decision['blocked']) && !self::$monitorMode) {
+                        \AIWAF\Core\StorageBackend::resolve($runtimeConfig)->blockIp(
+                            $reqIp,
+                            'UUID tampering (404) score=' . $decision['score'],
+                            null,
+                            ['path' => $reqPath, 'method' => $reqMethod, 'status' => $statusCode],
+                            (bool) $runtimeConfig->get('blacklist.reputation_enabled', true),
+                            (int) $runtimeConfig->get('blacklist.permanent_block_threshold', 5)
+                        );
+                    }
+                } elseif ($statusCode < 400) {
+                    \AIWAF\Core\UuidTamper::recordUuidSignal($reqIp, 'success', $now, $uuidConfig);
+                }
+            }
+        }
+
+        if (self::shouldApplyMiddlewareForPath($reqPath, 'logging_middleware', $runtimeConfig)) {
+            \AIWAF\Core\AccessLogger::record($runtimeConfig, [
+                'ip' => $reqIp,
+                'method' => $reqMethod,
+                'path' => $reqPath,
+                'status' => $statusCode,
+                'response_time' => $elapsed,
+                'bytes' => $bytes,
+                'timestamp' => $now,
+                'user_agent' => (string) ($ctx['user_agent'] ?? ($_SERVER['HTTP_USER_AGENT'] ?? '-')),
+                'referer' => (string) ($ctx['referer'] ?? ($_SERVER['HTTP_REFERER'] ?? '-')),
+            ]);
+        }
+    }
+
+    private static function extractUuidCandidate(string $path, array $query): ?string
+    {
+        if (isset($query['uuid']) && is_string($query['uuid']) && $query['uuid'] !== '') {
+            return $query['uuid'];
+        }
+        foreach (explode('/', trim($path, '/')) as $seg) {
+            if ($seg !== '' && (\AIWAF\Core\UuidTamper::isValidUuid($seg) || preg_match('/^[0-9a-f-]{32,36}$/i', $seg) === 1)) {
+                return $seg;
+            }
+        }
+        return null;
+    }
+
+    private static function resolveHoneypotCache(RuntimeConfig $runtimeConfig): ?\AIWAF\Core\HoneypotCache
+    {
+        $backend = strtolower((string) $runtimeConfig->get('honeypot.backend', 'file'));
+        if ($backend === 'redis' && class_exists(\Redis::class)) {
+            $redis = new \Redis();
+            $host = (string) $runtimeConfig->get('rate_limiting.redis.host', '127.0.0.1');
+            $port = (int) $runtimeConfig->get('rate_limiting.redis.port', 6379);
+            $timeout = (float) $runtimeConfig->get('rate_limiting.redis.timeout', 1.5);
+            if ($redis->connect($host, $port, $timeout)) {
+                $password = $runtimeConfig->get('rate_limiting.redis.password', null);
+                if (is_string($password) && $password !== '') {
+                    $redis->auth($password);
+                }
+                return \AIWAF\Core\HoneypotCache::fromRedis($redis);
+            }
+        }
+        if ($backend === 'apcu' && function_exists('apcu_enabled') && apcu_enabled()) {
+            return \AIWAF\Core\HoneypotCache::fromApcu();
+        }
+        return null;
+    }
+
+    /**
+     * A protection could not run. Balanced and strict fail closed with a 503; the monitor profile,
+     * which must never affect traffic, logs it and lets the request through.
+     */
+    private static function unavailable(string $message): void
+    {
+        Utils::log($message);
+        if (self::$monitorMode) {
+            Utils::log('AIWAF monitor: would return 503; letting the request through');
+            return;
+        }
+        \AIWAF\Core\BlockResponses::sendUnavailableResponse();
+    }
+
+    private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null): void
+    {
+        if (self::$monitorMode) {
+            Utils::log("AIWAF monitor: would block $ip with $status ($reason)");
+            return;
+        }
+        \AIWAF\Core\Telemetry::countRuntimeRule($reason);
+        if ($blocklist) {
+            $useReputation = $runtimeConfig ? (bool) $runtimeConfig->get('blacklist.reputation_enabled', true) : true;
+            $permanentThreshold = $runtimeConfig ? (int) $runtimeConfig->get('blacklist.permanent_block_threshold', 5) : 5;
+            $extendedInfo = [
+                'path' => Utils::getRequestPath(),
+                'method' => strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
+                'user_agent' => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 256),
+            ];
+            IPBlocker::blockIp($ip, $reason, null, $extendedInfo, $useReputation, $permanentThreshold);
+        }
+        if ($status === 429) \AIWAF\Core\BlockResponses::sendThrottleResponse();
+        if ($status === 409) \AIWAF\Core\BlockResponses::sendPageExpiredResponse();
+        \AIWAF\Core\BlockResponses::sendBlockedResponse($reason, $status);
     }
 
     private static function configureRateLimiter(RuntimeConfig $runtimeConfig): void
@@ -232,9 +667,9 @@ class AIWAF
 
         try {
             if ($backend === 'db') {
-                $dbPath = (string) $runtimeConfig->get('rate_limiting.db_path', dirname(__DIR__) . '/resources/rate_limit.sqlite');
+                $dbPath = (string) $runtimeConfig->get('rate_limiting.db_path', \AIWAF\Core\Paths::resource('rate_limit.sqlite'));
                 if ($dbPath === '') {
-                    $dbPath = dirname(__DIR__) . '/resources/rate_limit.sqlite';
+                    $dbPath = \AIWAF\Core\Paths::resource('rate_limit.sqlite');
                 }
                 $dir = dirname($dbPath);
                 if (!is_dir($dir)) {
@@ -242,15 +677,15 @@ class AIWAF
                 }
                 $pdo = new \PDO('sqlite:' . $dbPath);
                 $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
-                $pdo->exec('CREATE TABLE IF NOT EXISTS ratelimit (ip TEXT NOT NULL, period TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (ip, period))');
-                RateLimiter::initAdapter(new DbAdapter($pdo));
+                $pdo->exec('PRAGMA busy_timeout = 5000');
+                RateLimiter::init(new \AIWAF\RateLimit\SqliteSlidingDriver($pdo));
                 self::$rateLimiterConfigured = true;
                 return;
             }
 
             if ($backend === 'redis') {
                 if (!class_exists(\Redis::class)) {
-                    Utils::log('Rate limiting backend "redis" requested but ext-redis is unavailable; falling back to memory.');
+                    throw new \RuntimeException('Redis extension is unavailable.');
                 } else {
                     $host = (string) $runtimeConfig->get('rate_limiting.redis.host', '127.0.0.1');
                     $port = (int) $runtimeConfig->get('rate_limiting.redis.port', 6379);
@@ -269,7 +704,7 @@ class AIWAF
                     if ($database > 0) {
                         $redis->select($database);
                     }
-                    RateLimiter::initAdapter(new RedisAdapter($redis));
+                    RateLimiter::init(new \AIWAF\RateLimit\RedisSlidingDriver($redis));
                     self::$rateLimiterConfigured = true;
                     return;
                 }
@@ -277,44 +712,48 @@ class AIWAF
 
             if ($backend === 'apcu') {
                 if (!function_exists('apcu_enabled') || !apcu_enabled()) {
-                    Utils::log('Rate limiting backend "apcu" requested but APCu is unavailable/disabled; falling back to memory.');
+                    throw new \RuntimeException('APCu is unavailable.');
                 } else {
-                    RateLimiter::initAdapter(new ApcuAdapter());
+                    RateLimiter::init(new \AIWAF\RateLimit\ApcuSlidingDriver());
                     self::$rateLimiterConfigured = true;
                     return;
                 }
             }
         } catch (\Throwable $e) {
-            Utils::log('Rate limiting backend init failed (' . $backend . '): ' . $e->getMessage() . '. Falling back to memory.');
+            self::unavailable('Rate limiting backend init failed (' . $backend . '): ' . $e->getMessage());
+            $backend = 'memory'; // Monitor profile only: unavailable() has already exited otherwise.
         }
 
+        if ($backend !== 'memory') {
+            self::unavailable('Unknown rate limiting backend: ' . $backend);
+        }
+        // `aiwaf diagnose` warns about the memory backend (Telemetry::warnings): its counts are per process.
         RateLimiter::initAdapter(new InMemoryAdapter());
         self::$rateLimiterConfigured = true;
     }
 
-    private static function extractRequestFeatures(): array
+    private static function extractRequestFeatures(bool $pathKnown = false, ?string $ip = null, array $history = []): array
     {
         $path = Utils::getRequestPath();
         $status = isset($_SERVER['REDIRECT_STATUS']) ? (int) $_SERVER['REDIRECT_STATUS'] : 200;
 
-        $features = [
-            strlen($path),
-            DynamicKeywordManager::detect($path),
-            0.5,
-            in_array($status, [404, 500], true) ? 1 : 0,
-            0,
-            0,
-            isset($_POST['aiwaf_honeytrap']) ? 1 : 0,
-            UUIDTamperProtector::isSuspicious($path) ? 1 : 0,
-        ];
-        return $features;
+        return \AIWAF\Core\Anomaly::buildFeatureVector(
+            $path,
+            $status,
+            0.0,
+            microtime(true),
+            $history,
+            ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'],
+            $pathKnown,
+            false
+        );
     }
 
     private static function hasMinimumAiLogLines(int $required): bool
     {
         $featureLogPath = getenv('AIWAF_FEATURE_LOG');
         if (!is_string($featureLogPath) || trim($featureLogPath) === '') {
-            $featureLogPath = Config::FEATURE_LOG;
+            $featureLogPath = \AIWAF\Core\Paths::resource('request_features.csv');
         }
 
         if (!is_file($featureLogPath)) {
@@ -351,11 +790,15 @@ class AIWAF
     private static function shouldBlockAfterAnomalyPrediction(array $featureVector): bool
     {
         $keywordHits = (float) ($featureVector[1] ?? 0.0);
-        $statusSignal = (int) ($featureVector[3] ?? 0);
-        $honeypotSignal = (int) ($featureVector[6] ?? 0);
-        $uuidSignal = (int) ($featureVector[7] ?? 0);
+        $statusIdx = (float) ($featureVector[3] ?? -1.0);
+        $burstCount = (float) ($featureVector[4] ?? 0.0);
+        $total404 = (float) ($featureVector[5] ?? 0.0);
 
-        if ($honeypotSignal === 1 || $uuidSignal === 1 || $statusSignal === 1) {
+        if ($keywordHits == 0.0 && $total404 == 0.0 && $statusIdx !== 2.0) {
+            return false;
+        }
+
+        if ($statusIdx === 2.0 || $total404 >= 5.0 || $burstCount >= 25.0) {
             return true;
         }
 
@@ -375,26 +818,10 @@ class AIWAF
             }
         }
 
-        $rules = $runtimeConfig->get('path_rules', []);
-        if (!is_array($rules) || $rules === []) {
-            return true;
-        }
-
+        $rules = (array) $runtimeConfig->get('path_rules', []);
         $target = strtolower(trim($middlewareName));
-        foreach ($rules as $rule) {
-            if (!is_array($rule)) {
-                continue;
-            }
-
-            $pattern = $rule['PATH'] ?? $rule['path'] ?? null;
-            if (!is_string($pattern) || $pattern === '') {
-                continue;
-            }
-
-            if (!Exemptions::isPathExempt($path, [$pattern], true, true)) {
-                continue;
-            }
-
+        $rule = \AIWAF\Core\PathRulePolicy::bestRule($path, $rules);
+        if ($rule !== null) {
             $disable = $rule['DISABLE'] ?? $rule['disable'] ?? [];
             if (!is_array($disable)) {
                 return true;
@@ -438,6 +865,12 @@ class AIWAF
         $autoPatterns = (array) $runtimeConfig->get('exemptions.auto_exempt_patterns', []);
         foreach ($autoPatterns as $pattern) {
             if (self::matchesIpPattern($ip, (string) $pattern)) {
+                return true;
+            }
+        }
+
+        foreach (\AIWAF\Core\StorageBackend::resolve($runtimeConfig)->readAllowlist() as $allowPattern) {
+            if (self::matchesIpPattern($ip, (string) $allowPattern)) {
                 return true;
             }
         }
@@ -673,7 +1106,7 @@ class AIWAF
 
         $forest = new IsolationForest(200, 32);
         $forest->fit($matrix);
-        $modelPath = dirname(__DIR__) . '/resources/forest_model.json';
+        $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
         $forest->saveModel($modelPath);
 
         $thresholdRaw = getenv('AIWAF_AI_ANOMALY_THRESHOLD');

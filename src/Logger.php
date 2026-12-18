@@ -27,9 +27,7 @@ class Logger
         }
 
         // project-wide default (can live in Config.php)
-        return defined('\\AIWAF\\Config::FEATURE_LOG')
-            ? Config::FEATURE_LOG
-            : self::FALLBACK;
+        return \AIWAF\Core\Paths::resource('request_features.csv');
     }
 
     /** Append one feature vector */
@@ -51,22 +49,29 @@ class Logger
         fclose($fh);
     }
 
-    /** Build and append features from current request globals. */
-    public static function logRequest(): void
-    {
+    /** Build and append 6-element behavioral features matching AIWAF\Core\Anomaly::buildFeatureVector(). */
+    public static function logRequest(
+        ?int $statusCode = null,
+        float $responseTime = 0.0,
+        bool $pathKnown = false,
+        bool $exemptPath = false
+    ): void {
         $path = Utils::getRequestPath();
-        $status = isset($_SERVER['REDIRECT_STATUS']) ? (string) $_SERVER['REDIRECT_STATUS'] : '200';
+        $ip = Utils::getClientIp();
+        $status = $statusCode ?? (isset($_SERVER['REDIRECT_STATUS']) ? (int) $_SERVER['REDIRECT_STATUS'] : 200);
+        $now = microtime(true);
+        $history = Core\RequestHistory::get($ip, $now);
 
-        $vector = [
-            strlen($path),
-            DynamicKeywordManager::detect($path),
-            0.5,
-            in_array((int) $status, [404, 500], true) ? 1 : 0,
-            0,
-            0,
-            isset($_POST['aiwaf_honeytrap']) ? 1 : 0,
-            UUIDTamperProtector::isSuspicious($path) ? 1 : 0,
-        ];
+        $vector = Core\Anomaly::buildFeatureVector(
+            $path,
+            $status,
+            $responseTime,
+            $now,
+            $history,
+            ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'],
+            $pathKnown,
+            $exemptPath
+        );
 
         self::log($vector);
     }

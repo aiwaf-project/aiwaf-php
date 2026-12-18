@@ -23,6 +23,16 @@ final class BlockResponses
         return [["error" => "too_many_requests"], 429];
     }
 
+    public static function unavailableResponse(): array
+    {
+        return [["error" => "temporarily_unavailable"], 503];
+    }
+
+    public static function pageExpiredResponse(): array
+    {
+        return [['error' => 'page_expired', 'message' => 'Page has expired. Please reload and try again.', 'reload_required' => true], 409];
+    }
+
     /**
      * Send standard WAF JSON response and exit.
      */
@@ -39,6 +49,24 @@ final class BlockResponses
         http_response_code(429);
         header('Content-Type: application/json');
         echo json_encode(["error" => "too_many_requests"]);
+        exit;
+    }
+
+    public static function sendUnavailableResponse(): void
+    {
+        [$payload, $status] = self::unavailableResponse();
+        http_response_code($status);
+        header('Content-Type: application/json');
+        echo json_encode($payload);
+        exit;
+    }
+
+    public static function sendPageExpiredResponse(): void
+    {
+        [$payload, $status] = self::pageExpiredResponse();
+        http_response_code($status);
+        header('Content-Type: application/json');
+        echo json_encode($payload);
         exit;
     }
 }

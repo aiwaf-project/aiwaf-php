@@ -12,7 +12,7 @@ class DbDriver implements DriverInterface
 
     public function increment(string $ip, int $periodSeconds): int
     {
-        $period = gmdate('YmdHi');
+        $period = sprintf('%012d', (int) floor(time() / max(1, $periodSeconds)));
         $driver = strtolower((string) $this->pdo->getAttribute(\PDO::ATTR_DRIVER_NAME));
         if ($driver === 'sqlite') {
             $stmt = $this->pdo->prepare(

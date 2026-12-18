@@ -39,8 +39,7 @@ class Utils
 
     public static function saveBlockedIps(array $blockedIps): void
     {
-        $projectRoot = dirname(__DIR__);
-        $resourcesPath = $projectRoot . '/resources';
+        $resourcesPath = \AIWAF\Core\Paths::resourceDir();
         $blockedIpsFile = $resourcesPath . '/blocked_ips.json';
 
         if (!file_exists($resourcesPath)) {

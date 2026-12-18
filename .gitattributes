@@ -1,2 +1,9 @@
-examples/ export-ignore
-tools/ export-ignore
+# Left out of the Composer package (GitHub's archive, which Packagist installs from).
+/.github/** export-ignore
+/examples/** export-ignore
+/tests/** export-ignore
+/tools/** export-ignore
+/.dockerignore export-ignore
+/phpunit.xml export-ignore
+/PYTHON_PARITY.md export-ignore
+/phpunit export-ignore

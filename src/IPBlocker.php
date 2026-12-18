@@ -1,13 +1,26 @@
 <?php
 namespace AIWAF;
 
-use AIWAF\Core\BlacklistManager;
+use AIWAF\Core\StorageBackend;
 
 class IPBlocker
 {
-    public static function blockIp(string $ip, string $reason = 'Runtime block', ?int $duration = null): void
-    {
-        BlacklistManager::block($ip, Config::BLOCKED_IPS_PATH, $reason, $duration);
+    public static function blockIp(
+        string $ip,
+        string $reason = 'Runtime block',
+        ?int $duration = null,
+        ?array $extendedRequestInfo = null,
+        bool $useReputation = false,
+        int $permanentThreshold = 5
+    ): void {
+        StorageBackend::resolve()->blockIp(
+            $ip,
+            $reason,
+            $duration,
+            $extendedRequestInfo,
+            $useReputation,
+            $permanentThreshold
+        );
         Utils::log("Blocking IP: $ip");
     }
 
@@ -23,17 +36,17 @@ class IPBlocker
 
     public static function getBlockedIps(): array
     {
-        return BlacklistManager::all(Config::BLOCKED_IPS_PATH);
+        return StorageBackend::resolve()->allBlockedIps();
     }
 
     public static function isBlocked(string $ip): bool
     {
-        return BlacklistManager::isBlocked($ip, Config::BLOCKED_IPS_PATH);
+        return StorageBackend::resolve()->isBlocked($ip);
     }
 
     public static function unblockIp(string $ip): void
     {
-        BlacklistManager::unblock($ip, Config::BLOCKED_IPS_PATH);
+        StorageBackend::resolve()->unblockIp($ip);
     }
 
     /**
@@ -41,7 +54,7 @@ class IPBlocker
      */
     public static function getBlockedEntries(): array
     {
-        return BlacklistManager::allEntries(Config::BLOCKED_IPS_PATH);
+        return StorageBackend::resolve()->allEntries();
     }
 
     /**
@@ -49,6 +62,6 @@ class IPBlocker
      */
     public static function getBlockedInfo(string $ip): ?array
     {
-        return BlacklistManager::getEntry($ip, Config::BLOCKED_IPS_PATH);
+        return StorageBackend::resolve()->getBlock($ip);
     }
 }

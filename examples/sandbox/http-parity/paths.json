@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "routes": {
+    "/plain/schema": {"inputs": {"quantity": "int"}, "inputs_complete": true},
+    "/laravel/schema": {"inputs": {"quantity": "int"}, "inputs_complete": true},
+    "/symfony/schema": {"inputs": {"quantity": "int"}, "inputs_complete": true}
+  }
+}

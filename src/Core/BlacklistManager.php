@@ -3,8 +3,15 @@ namespace AIWAF\Core;
 
 final class BlacklistManager
 {
-    public static function block(string $ip, string $path, string $reason = 'Manual block', ?int $duration = null): void
-    {
+    public static function block(
+        string $ip,
+        string $path,
+        string $reason = 'Manual block',
+        ?int $duration = null,
+        ?array $extendedRequestInfo = null,
+        bool $useReputation = false,
+        int $permanentThreshold = 5
+    ): void {
         $entries = self::readEntries($path);
         $now = microtime(true);
 
@@ -14,23 +21,53 @@ final class BlacklistManager
                 continue;
             }
 
+            if ($useReputation) {
+                $decision = Reputation::evaluate($entry, $reason, $now);
+                $entry['score'] = $decision['score'];
+                $entry['offenses'] = $decision['offenses'];
+                $entry['reasons'] = $decision['reasons'];
+                $entry['reputation_reason'] = Reputation::formatBlockReason($decision);
+                if ($duration === null) {
+                    $duration = $decision['offenses'] >= $permanentThreshold ? null : ($decision['duration'] ?? Reputation::FIRST_BLOCK_SECONDS);
+                }
+            }
+
             $entry['reason'] = $reason;
             $entry['blocked_at'] = $now;
             $entry['duration'] = $duration;
             $entry['permanent'] = $duration === null;
+            if ($extendedRequestInfo !== null) {
+                $entry['extended_request_info'] = $extendedRequestInfo;
+            }
             $updated = true;
             break;
         }
         unset($entry);
 
         if (!$updated) {
-            $entries[] = [
+            $newEntry = [
                 'ip' => $ip,
                 'reason' => $reason,
                 'blocked_at' => $now,
                 'duration' => $duration,
                 'permanent' => $duration === null,
             ];
+            if ($useReputation) {
+                $decision = Reputation::evaluate([], $reason, $now);
+                $newEntry['score'] = $decision['score'];
+                $newEntry['offenses'] = $decision['offenses'];
+                $newEntry['reasons'] = $decision['reasons'];
+                $newEntry['reputation_reason'] = Reputation::formatBlockReason($decision);
+                if ($duration === null) {
+                    $effective = $decision['offenses'] >= $permanentThreshold ? null : ($decision['duration'] ?? Reputation::FIRST_BLOCK_SECONDS);
+                    $newEntry['duration'] = $effective;
+                    $newEntry['permanent'] = $effective === null;
+                }
+            }
+            if ($extendedRequestInfo !== null) {
+                $newEntry['extended_request_info'] = $extendedRequestInfo;
+            }
+            $entries[] = $newEntry;
         }
 
         self::writeEntries($path, $entries);
@@ -156,13 +193,29 @@ final class BlacklistManager
                 }
             }
 
-            $entries[] = [
+            $newRow = [
                 'ip' => $ip,
                 'reason' => isset($row['reason']) ? (string) $row['reason'] : 'Manual block',
                 'blocked_at' => isset($row['blocked_at']) ? (float) $row['blocked_at'] : 0.0,
                 'duration' => $duration,
                 'permanent' => isset($row['permanent']) ? (bool) $row['permanent'] : ($duration === null),
             ];
+            if (isset($row['score'])) {
+                $newRow['score'] = (int) $row['score'];
+            }
+            if (isset($row['offenses'])) {
+                $newRow['offenses'] = (int) $row['offenses'];
+            }
+            if (isset($row['reasons']) && is_array($row['reasons'])) {
+                $newRow['reasons'] = $row['reasons'];
+            }
+            if (isset($row['reputation_reason'])) {
+                $newRow['reputation_reason'] = (string) $row['reputation_reason'];
+            }
+            if (isset($row['extended_request_info']) && is_array($row['extended_request_info'])) {
+                $newRow['extended_request_info'] = $row['extended_request_info'];
+            }
+            $entries[] = $newRow;
         }
 
         return $entries;

@@ -12,18 +12,27 @@ coverage/
 .vscode/
 *.sublime-*
 *.sw?
-*~  # Vim/Nano swap files
+# Vim/Nano swap files
+*~
 
 # OS cruft
 .DS_Store
 Thumbs.db
 
 # Logs / runtime
-resources/*.json      # remove if you *want* model + blocked_ips in Git
-resources/*.csv       # request/training feature logs
-resources/*.lock      # lock files for atomic writes
-resources/*.tmp*      # transient temp files
+# Runtime state (blocklist, keywords, trained model); never shipped
+resources/*.json
+resources/honeypot_timing/
+resources/*.sqlite
+aiwaf_data/
+# request/training feature logs
+resources/*.csv
+# lock files for atomic writes
+resources/*.lock
+# transient temp files
+resources/*.tmp*
 *.log
+aiwaf_logs/
 
 # Sandbox generated validation artifacts
 examples/sandbox/results_*.json

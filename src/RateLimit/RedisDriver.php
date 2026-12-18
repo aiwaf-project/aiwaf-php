@@ -12,7 +12,7 @@ class RedisDriver implements DriverInterface
 
     public function increment(string $ip, int $periodSeconds): int
     {
-        $period = gmdate('YmdHi');            // e.g. 202504281405
+        $period = (string) floor(time() / max(1, $periodSeconds));
         $key    = "rl:$ip:$period";
         $count  = $this->redis->incr($key);
         if ($count === 1) {

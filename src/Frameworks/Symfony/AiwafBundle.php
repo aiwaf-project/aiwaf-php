@@ -2,8 +2,60 @@
 
 namespace AIWAF\Frameworks\Symfony;
 
+use AIWAF\Config;
+use AIWAF\Core\RuntimeConfig;
+use AIWAF\Core\StorageBackend;
+use Symfony\Component\Console\Application;
 use Symfony\Component\HttpKernel\Bundle\Bundle;
 
 class AiwafBundle extends Bundle
 {
+    public function boot(): void
+    {
+        StorageBackend::setActiveConfig(Config::toRuntimeConfig());
+    }
+
+    public function build($container): void
+    {
+        parent::build($container);
+
+        if (is_object($container) && method_exists($container, 'hasDefinition') && method_exists($container, 'register')) {
+            if (!$container->hasDefinition(RuntimeConfig::class)) {
+                $container->register(RuntimeConfig::class, RuntimeConfig::class)
+                    ->setFactory([Config::class, 'toRuntimeConfig']);
+            }
+            if (!$container->hasDefinition(AiwafSubscriber::class)) {
+                $def = $container->register(AiwafSubscriber::class, AiwafSubscriber::class);
+                if (method_exists($def, 'addTag')) {
+                    $def->addTag('kernel.event_subscriber');
+                }
+            }
+            foreach ($this->getConsoleCommandClasses() as $cmdClass) {
+                if (!$container->hasDefinition($cmdClass)) {
+                    $def = $container->register($cmdClass, $cmdClass);
+                    if (method_exists($def, 'addTag')) {
+                        $def->addTag('console.command');
+                    }
+                }
+            }
+        }
+    }
+
+    public function registerCommands(Application $application): void
+    {
+        foreach ($this->getConsoleCommandClasses() as $cmdClass) {
+            $application->add(new $cmdClass());
+        }
+    }
+
+    /**
+     * @return array<int, class-string>
+     */
+    public function getConsoleCommandClasses(): array
+    {
+        return [
+            Command\AiwafAuditCommand::class,
+            Command\AiwafDiagnoseCommand::class,
+        ];
+    }
 }
