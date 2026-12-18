@@ -177,7 +177,8 @@ For each route, `.aiwaf/paths.json` records:
 - `handlers`: each action that serves the path, with its `host` (Laravel route domain, empty for any host), `methods` and `view`. When a path has more than one handler, for example `GET /orders` and `POST /orders` served by different actions, or the same path on two subdomains, the input fields above are written on each handler instead of on the route.
 
 For a request to a path with several handlers, AIWAF checks inputs only against the handler that serves it:
-- In Laravel, the `aiwaf` middleware passes the route Laravel matched, so its own action's schema is used.
+- In Laravel, the `aiwaf` middleware passes the route Laravel matched: its template (`/orders/{id}`), the method it routed by (a form's `_method` included), its domain, its action and its parameters. AIWAF looks the policy up by that template rather than matching the path itself, so templates that overlap (`/orders/{id}` constrained to digits and `/orders/{slug}`) each get their own, and optional (`{year?}`) and multi-segment (`where('path', '.*')`) parameters work. A template missing from the manifest gets no policy until you run `init` again.
+- `_method` is allowed in strict mode alongside the CSRF fields.
 - Elsewhere, AIWAF picks the handler by the request method and the `Host` header.
 - Behind a trusted proxy (`AIWAF_TRUSTED_PROXIES`), the host comes from `X-Forwarded-Host`.
 - If more than one handler could serve the request with different schemas and nothing says which (for example one handler for any host and one for a subdomain that both accept `POST`), the request is logged as `Route schema ambiguous` and no handler's schema is applied to it, rather than the wrong one.

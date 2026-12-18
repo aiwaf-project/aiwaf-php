@@ -25,7 +25,7 @@ final class RouteRisks
     public const INPUT_TYPES = ['int', 'float', 'bool', 'uuid', 'text'];
 
     public const STRICT_ALLOWED = [
-        'csrfmiddlewaretoken', 'csrf_token', '_csrf', '_token', 'authenticity_token',
+        'csrfmiddlewaretoken', 'csrf_token', '_csrf', '_token', 'authenticity_token', '_method',
         'utm_*', 'fbclid', 'gclid', 'msclkid', '_',
     ];
 
@@ -38,8 +38,15 @@ final class RouteRisks
     private ?array $strict = null;
     public bool $hasInputs = false;
     private string $requestHost = '';
-    /** @var array{domain?: string|null, view?: string}|null */
+    /**
+     * The route the framework matched: its template (uri), the method it routed by, its domain,
+     * action (view) and raw path parameters.
+     *
+     * @var array{uri?: string, method?: string, domain?: string|null, view?: string, parameters?: array<string, string>}|null
+     */
     private ?array $matchedRoute = null;
+    /** @var array<string, int> template key => index in $routes */
+    private array $templates = [];
 
     public function __construct(?array $manifest)
     {
@@ -130,6 +137,9 @@ final class RouteRisks
             }
             return strlen($b['path']) <=> strlen($a['path']);
         });
+        foreach ($this->routes as $index => $route) {
+            $this->templates[self::templateKey($route['path'])] ??= $index;
+        }
 
         $strictCfg = $manifest['strict_inputs'] ?? null;
         if (is_array($strictCfg)) {
@@ -391,8 +401,14 @@ final class RouteRisks
                 continue;
             }
             $name = null;
+            $optional = false;
             if (preg_match('/^(?:<(?:[^:>]+:)?([^>]+)>|\{\*?([^:}]+)(?::[^}]*)?\}|:([^\/?*]+)[?*]?)$/', $segment, $m) === 1) {
                 $name = ($m[1] ?? '') !== '' ? $m[1] : (($m[2] ?? '') !== '' ? $m[2] : ($m[3] ?? ''));
+                // Laravel's optional parameter, {id?}: the segment may be left out.
+                if (substr($name, -1) === '?') {
+                    $name = substr($name, 0, -1);
+                    $optional = true;
+                }
             }
             if (preg_match('/^(?:<path:[^>]+>|\{\*?[^:}]+:(?:path|\.\*|\.\+)\}|\{\*[^}]+\}|:[^\/?*]+\*|\*\*)$/', $segment) === 1) {
                 $names[] = $name ?? '';
@@ -402,7 +418,7 @@ final class RouteRisks
                 $pattern .= '/([^/]+)';
             } elseif ($name !== null) {
                 $names[] = $name;
-                $pattern .= '/([^/]+)';
+                $pattern .= $optional ? '(?:/([^/]+))?' : '/([^/]+)';
             } else {
                 $pattern .= '/' . preg_quote($segment, '~');
             }
@@ -417,15 +433,11 @@ final class RouteRisks
     public function inspect(string $path, string $query = '', string $body = ''): array
     {
         $path = $path !== '' ? $path : '/';
-        foreach ($this->routes as $route) {
-            if (preg_match($route['compiled']['pattern'], $path, $matches) !== 1) {
-                continue;
-            }
+        $route = $this->findRoute($path);
+        if ($route !== null) {
             $items = self::requestInputs($query, $body);
-            foreach ($route['compiled']['names'] as $idx => $name) {
-                if (isset($matches[$idx + 1]) && $matches[$idx + 1] !== '') {
-                    $items[] = [$name, $matches[$idx + 1]];
-                }
+            foreach ($this->pathParameters($route, $path) ?? [] as [$name, $value, $_offset]) {
+                $items[] = [$name, $value];
             }
             $events = [];
             $seen = [];
@@ -489,6 +501,8 @@ final class RouteRisks
         ?string $found,
         string $source = 'payload'
     ): ?array {
+        // The method the framework routed by (Laravel honours a form's _method override).
+        $method = (string) ($this->matchedRoute['method'] ?? $method);
         if ($found === null) {
             return $this->reviewMethod($method, $path, $query, $body, $budget, null);
         }
@@ -515,7 +529,8 @@ final class RouteRisks
             return null;
         }
         $path = $path !== '' ? $path : '/';
-        if (preg_match($route['compiled']['pattern'], $path, $matches, PREG_OFFSET_CAPTURE) !== 1) {
+        $parameters = $this->pathParameters($route, $path);
+        if ($parameters === null) {
             return null;
         }
         $hasEmptyRiskInput = false;
@@ -529,11 +544,7 @@ final class RouteRisks
 
         $rebuilt = '';
         $last = 0;
-        foreach ($route['compiled']['names'] as $index => $name) {
-            if (!isset($matches[$index + 1])) {
-                continue;
-            }
-            [$matchedText, $matchedOffset] = $matches[$index + 1];
+        foreach ($parameters as $index => [$name, $matchedText, $matchedOffset]) {
             $kind = $route['path_types'][$index] ?? ($route['inputs'][$name] ?? 'text');
             $text = RcePolicy::decodeBytes($matchedText, true);
 
@@ -557,6 +568,12 @@ final class RouteRisks
                 }
             }
 
+            if ($matchedOffset === null) {
+                // Parameters from the framework, not found in the path by this template's
+                // pattern (a constraint such as where('path', '.*')): no path to rebuild.
+                $relaxable = false;
+                continue;
+            }
             $rebuilt .= substr($path, $last, $matchedOffset - $last) . '1';
             $last = $matchedOffset + strlen($matchedText);
         }
@@ -808,8 +825,19 @@ final class RouteRisks
         return true;
     }
 
+    /**
+     * The manifest route for this request. When the framework has matched a route, that route's
+     * template is the identity: two templates that both fit the path (Laravel tells
+     * /orders/{id} where id is numeric from /orders/{slug} by their constraints) are never
+     * confused, and a template the manifest doesn't know gets no policy rather than another's.
+     */
     private function findRoute(string $path): ?array
     {
+        $uri = $this->matchedRoute['uri'] ?? null;
+        if (is_string($uri) && $uri !== '') {
+            $index = $this->templates[self::templateKey($uri)] ?? null;
+            return $index === null ? null : $this->routes[$index];
+        }
         $path = $path !== '' ? $path : '/';
         foreach ($this->routes as $route) {
             if (preg_match($route['compiled']['pattern'], $path) === 1) {
@@ -817,6 +845,41 @@ final class RouteRisks
             }
         }
         return null;
+    }
+
+    private static function templateKey(string $template): string
+    {
+        return Exemptions::normalizePath($template, false);
+    }
+
+    /**
+     * The route's path parameters as [name, value, offset in $path] in template order. Read from
+     * the path with the template's pattern; when that doesn't fit (a framework constraint lets a
+     * parameter span segments), from the parameters the framework matched, with no offset.
+     *
+     * @return array<int, array{0: string, 1: string, 2: int|null}>|null
+     */
+    private function pathParameters(array $route, string $path): ?array
+    {
+        $out = [];
+        if (preg_match($route['compiled']['pattern'], $path, $matches, PREG_OFFSET_CAPTURE) === 1) {
+            foreach ($route['compiled']['names'] as $index => $name) {
+                if (isset($matches[$index + 1]) && $matches[$index + 1][1] >= 0 && $matches[$index + 1][0] !== '') {
+                    $out[$index] = [$name, $matches[$index + 1][0], $matches[$index + 1][1]];
+                }
+            }
+            return $out;
+        }
+        $given = $this->matchedRoute['parameters'] ?? null;
+        if (!is_array($given)) {
+            return null;
+        }
+        foreach ($route['compiled']['names'] as $index => $name) {
+            if (isset($given[$name]) && is_scalar($given[$name]) && (string) $given[$name] !== '') {
+                $out[$index] = [$name, (string) $given[$name], null];
+            }
+        }
+        return $out;
     }
 
     private static function checkSink(string $sink, string $text): ?string

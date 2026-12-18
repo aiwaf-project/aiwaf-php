@@ -311,17 +311,19 @@ class AIWAF
 
         if (!$ipExempt && !$pathExempt) {
             $resolvedMethods = $routeMethods ?? ($manifestRoutes !== [] ? \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) : null);
+            // The method the framework routed by: Laravel serves POST with _method=PUT as PUT.
+            $routedMethod = strtoupper((string) ($routeOptions['matched_route']['method'] ?? $method));
             if (is_array($resolvedMethods) && $resolvedMethods !== []) {
                 $acceptsGet = in_array('GET', $resolvedMethods, true);
                 $acceptsPost = in_array('POST', $resolvedMethods, true);
-                $acceptsMethod = in_array($method, $resolvedMethods, true);
+                $acceptsMethod = in_array($routedMethod, $resolvedMethods, true);
             } else {
                 $acceptsGet = false;
                 $acceptsPost = true;
                 $acceptsMethod = true;
             }
             $methodDecision = \AIWAF\Core\MethodValidation::evaluateMethodPolicy(
-                $method,
+                $routedMethod,
                 $path,
                 $acceptsGet,
                 $acceptsPost,

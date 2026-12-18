@@ -29,11 +29,15 @@ class AiwafMiddleware
                     $routeOptions = RouteAttributeResolver::resolveController($controller);
                 }
             }
-            // The route Laravel matched, so AIWAF checks inputs against this action's schema when
-            // several actions (other methods, other domains) share the path.
+            // The route Laravel matched: AIWAF looks its policy up by this template, method,
+            // domain and action rather than matching the path itself, so overlapping templates
+            // that Laravel tells apart by parameter constraints are never confused.
             $routeOptions['matched_route'] = [
+                'uri' => method_exists($route, 'uri') ? '/' . ltrim((string) $route->uri(), '/') : null,
+                'method' => strtoupper((string) $request->getMethod()),
                 'domain' => method_exists($route, 'getDomain') ? $route->getDomain() : null,
                 'view' => self::actionView(method_exists($route, 'getActionName') ? (string) $route->getActionName() : ''),
+                'parameters' => self::rawParameters($route),
             ];
         }
 
@@ -50,6 +54,27 @@ class AiwafMiddleware
     }
 
     /** "App\\Http\\Controllers\\OrderController@store" as "App\\Http\\Controllers\\OrderController::store", as the manifest names it. */
+    /**
+     * The path parameters as matched, before route model binding replaces them with models.
+     *
+     * @return array<string, string>
+     */
+    private static function rawParameters(object $route): array
+    {
+        $parameters = [];
+        try {
+            $given = method_exists($route, 'originalParameters') ? $route->originalParameters() : [];
+        } catch (\Throwable $e) {
+            return [];
+        }
+        foreach ((array) $given as $name => $value) {
+            if (is_scalar($value)) {
+                $parameters[(string) $name] = (string) $value;
+            }
+        }
+        return $parameters;
+    }
+
     private static function actionView(string $actionName): string
     {
         if ($actionName === '' || $actionName === 'Closure') {

@@ -34,6 +34,12 @@ Runtime dependency: `nikic/php-parser`.
   applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
   request method, so they can't pick a handler and return `ambiguous` on such paths: use
   `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
+- **The route Laravel matched:** the middleware passes its template, routed method, domain,
+  action and raw parameters, and AIWAF uses that route's policy instead of choosing a template
+  from the path. Overlapping templates that Laravel separates by parameter constraints, optional
+  parameters (`{year?}`, also matched without a framework) and parameters spanning segments are
+  handled, and a POST with `_method=PUT` is validated and checked as PUT. `_method` is allowed
+  in strict mode.
 - **Controller identity:** a route's action is recorded with its fully qualified class
   (`App\Http\Controllers\Shop\OrderController::store`), resolving `use` imports and aliases,
   by `init`, Artisan and the Laravel middleware alike. Aliased controllers now get their schemas,
