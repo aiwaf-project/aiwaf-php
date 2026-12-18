@@ -557,13 +557,18 @@ class PathManifest
      */
     public static function resolvePath(string $manifestPath): string
     {
-        $isAbsolute = $manifestPath === '' || $manifestPath[0] === '/' || $manifestPath[0] === '\\'
-            || preg_match('#^[A-Za-z]:[/\\\\]#', $manifestPath) === 1;
-        if ($isAbsolute || is_file($manifestPath)) {
+        if (self::isAbsolutePath($manifestPath) || is_file($manifestPath)) {
             return $manifestPath;
         }
         $fromRoot = Paths::projectRoot() . '/' . $manifestPath;
         return is_file($fromRoot) ? $fromRoot : $manifestPath;
+    }
+
+    /** '' counts as absolute: there is nothing to look up. */
+    public static function isAbsolutePath(string $path): bool
+    {
+        return $path === '' || $path[0] === '/' || $path[0] === '\\'
+            || preg_match('#^[A-Za-z]:[/\\\\]#', $path) === 1;
     }
 
     public static function loadRoutes(string $manifestPath): array
@@ -821,7 +826,7 @@ class PathManifest
     public static function writeManifest(array $manifest, string $outputPath = self::DEFAULT_MANIFEST_PATH): string
     {
         $dir = dirname($outputPath);
-        if (!is_dir($dir) && !mkdir($dir, 0777, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
             throw new \RuntimeException('Unable to create manifest directory: ' . $dir);
         }
         $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
@@ -830,7 +835,7 @@ class PathManifest
         }
         $json .= "\n";
         $tmp = $dir . DIRECTORY_SEPARATOR . '.' . basename($outputPath) . '.' . bin2hex(random_bytes(6)) . '.tmp';
-        if (file_put_contents($tmp, $json, LOCK_EX) === false || !@rename($tmp, $outputPath)) {
+        if (@file_put_contents($tmp, $json, LOCK_EX) === false || !@rename($tmp, $outputPath)) {
             @unlink($tmp);
             throw new \RuntimeException('Unable to write manifest: ' . $outputPath);
         }

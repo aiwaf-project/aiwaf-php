@@ -40,9 +40,15 @@ Runtime dependency: `nikic/php-parser`.
   changed, such as `inputs +coupon`) or no longer generated, so a controller that starts reading
   a new field on an unchanged route fails CI. It compares the policy, not the build time, hashes
   or formatting, and lists the actions whose inputs `init` couldn't fully infer (closures,
-  actions in `vendor/` or outside the analyzed path, `$request->all()`) as not verified. The
-  manifest records which external input sources (OpenAPI, recorded, declared) shaped it, and
-  `--check` names a difference in them as a likely cause. The audit report gains `analyzed`,
+  actions in `vendor/` or outside the analyzed path, `$request->all()`) as not verified.
+  `init` and `--check` default to the manifest the runtime loads (`AIWAF_PATH_MANIFEST` or
+  `aiwaf.manifest_path`) rather than always `.aiwaf/paths.json`, so CI checks the file the app
+  uses; `--output` still names another file, and an empty `--output` is an error. A relative
+  path is found as the runtime finds it (the current folder, then the project root), and a new
+  file goes in the project root. A path `init` can't write gives an error rather than a stack
+  trace. The Laravel config gains `manifest_path` (from `AIWAF_PATH_MANIFEST`), so the setting
+  survives `config:cache`. The manifest records which external input sources (OpenAPI,
+  recorded, declared) shaped it, and `--check` names a difference in them as a likely cause. The audit report gains `analyzed`,
   every function and method it read. `aiwaf:init` itself now validates the policy before
   writing it and leaves the existing file alone when it finds no routes or the result has
   routes, risks or handlers of the wrong shape (a first run with no routes still writes); `PathManifest::writeManifest()` throws instead of writing an empty file when the

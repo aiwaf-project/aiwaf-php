@@ -2,6 +2,9 @@
 
 return [
     'profile' => env('AIWAF_PROFILE', 'balanced'),
+    // The route policy `aiwaf:init` writes and checks and the middleware loads. Read here so that
+    // `config:cache`, which stops Laravel loading .env, keeps it; unset means .aiwaf/paths.json.
+    'manifest_path' => env('AIWAF_PATH_MANIFEST'),
     'storage' => [
         'backend' => env('AIWAF_STORAGE_BACKEND', 'file'),
         'file_path' => env('AIWAF_STORAGE_FILE_PATH', 'aiwaf_data.json'),

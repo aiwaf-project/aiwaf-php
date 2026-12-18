@@ -75,7 +75,9 @@ PHP;
         $command = new AiwafInitCommand();
         $command->setLaravel($app ?? $this->app());
         $output = new BufferedOutput();
-        $code = $command->run(new ArrayInput(['path' => $this->dir, '--output' => $this->dir . '/paths.json'] + $options), $output);
+        $options = array_key_exists('--output', $options) ? $options : ['--output' => $this->dir . '/paths.json'] + $options;
+        $options = array_filter($options, static fn ($v): bool => $v !== null);
+        $code = $command->run(new ArrayInput(['path' => $this->dir] + $options), $output);
         return [$code, $output->fetch()];
     }
 
@@ -305,5 +307,82 @@ PHP;
         $this->assertSame(["route /a has protections that aren't an object"],
             PathManifest::validateManifest(['routes' => ['/a' => ['protections' => 'on']]]));
         $this->assertSame([], PathManifest::validateManifest(['routes' => ['/a' => ['injection_risks' => [['sink' => 'sql', 'input' => 'q']]]]]));
+    }
+    public function testWithoutOutputItUsesTheManifestTheRuntimeLoads(): void
+    {
+        $runtime = $this->dir . '/runtime/policy.json';
+        $previous = getenv('AIWAF_PATH_MANIFEST');
+        putenv('AIWAF_PATH_MANIFEST=' . $runtime);
+        try {
+            [$code, $out] = $this->init(['--output' => null]);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('to ' . $runtime, $out);
+            $this->assertFileExists($runtime);
+            $this->assertFileDoesNotExist($this->dir . '/paths.json');
+            [$code, $out] = $this->init(['--check' => true, '--output' => null]);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('The route policy at ' . $runtime . ' matches', $out);
+
+            // The file the runtime loads is the one checked: a current copy elsewhere doesn't pass it.
+            copy($runtime, $this->dir . '/paths.json');
+            $this->controller(str_replace("return \$request->input('qty');", "return \$request->input('coupon');", self::CONTROLLER));
+            $this->init(['--output' => $this->dir . '/paths.json']);
+            $this->assertSame(0, $this->init(['--check' => true])[0]);
+            [$code, $out] = $this->init(['--check' => true, '--output' => null]);
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString('The route policy at ' . $runtime . ' is out of date', $out);
+        } finally {
+            putenv($previous === false ? 'AIWAF_PATH_MANIFEST' : 'AIWAF_PATH_MANIFEST=' . $previous);
+        }
+    }
+
+    public function testAnUnwritablePathIsAnErrorNotACrash(): void
+    {
+        file_put_contents($this->dir . '/file.txt', 'x');
+        [$code, $out] = $this->init(['--output' => $this->dir . '/file.txt/paths.json']);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('Unable to create manifest directory: ' . $this->dir . '/file.txt', $out);
+        $this->assertStringContainsString('Pass --output to write the policy somewhere else.', $out);
+    }
+
+    public function testAnEmptyOutputIsAnError(): void
+    {
+        foreach ([[], ['--check' => true]] as $options) {
+            [$code, $out] = $this->init(['--output' => ''] + $options);
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString('--output is empty.', $out);
+        }
+        $this->assertFileDoesNotExist($this->dir . '/paths.json');
+    }
+
+    public function testARelativePathIsWhereTheRuntimeLooks(): void
+    {
+        // Run from another folder: a new relative file goes in the project root, where the
+        // runtime finds it, and --check reads that same file.
+        $name = '.aiwaf_test_' . bin2hex(random_bytes(4)) . '.json';
+        $inRoot = \AIWAF\Core\Paths::projectRoot() . '/' . $name;
+        $cwd = (string) getcwd();
+        chdir($this->dir);
+        try {
+            [$code, $out] = $this->init(['--output' => $name]);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('to ' . $inRoot, $out);
+            $this->assertFileExists($inRoot);
+            $this->assertFileDoesNotExist($this->dir . '/' . $name);
+            $this->assertSame(PathManifest::resolvePath($name), $inRoot);
+            [$code, $out] = $this->init(['--check' => true, '--output' => $name]);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('The route policy at ' . $inRoot . ' matches', $out);
+        } finally {
+            chdir($cwd);
+            @unlink($inRoot);
+        }
+    }
+
+    public function testTheLaravelConfigCarriesTheManifestPath(): void
+    {
+        // Read through config(), so config:cache (which stops Laravel loading .env) keeps it.
+        $this->assertStringContainsString("'manifest_path' => env('AIWAF_PATH_MANIFEST'),",
+            (string) file_get_contents(__DIR__ . '/../src/Frameworks/Laravel/config/aiwaf.php'));
     }
 }

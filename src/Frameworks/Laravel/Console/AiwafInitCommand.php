@@ -2,10 +2,12 @@
 
 namespace AIWAF\Frameworks\Laravel\Console;
 
+use AIWAF\Config;
 use AIWAF\Core\InjectionAnalysis;
 use AIWAF\Core\InputSchema;
 use AIWAF\Core\InputSources;
 use AIWAF\Core\PathManifest;
+use AIWAF\Core\Paths;
 use AIWAF\Frameworks\Laravel\LiveRoutes;
 use Illuminate\Console\Command;
 
@@ -13,17 +15,28 @@ class AiwafInitCommand extends Command
 {
     protected $signature = 'aiwaf:init
         {path=. : Application root}
-        {--output=.aiwaf/paths.json : Manifest output path}
+        {--output= : Manifest path; default: the manifest_path AIWAF loads at runtime (AIWAF_PATH_MANIFEST or aiwaf.manifest_path, else .aiwaf/paths.json)}
         {--no-audit : Skip static AST injection audit}
-        {--check : Build the policy in memory and compare it with the file at --output; write nothing, exit 1 if it is missing, invalid or out of date}';
-    protected $description = 'Discover Laravel routes and FormRequest schemas into .aiwaf/paths.json, or check the deployed file against them';
+        {--check : Build the policy in memory and compare it with the manifest; write nothing, exit 1 if it is missing, invalid or out of date}';
+    protected $description = 'Discover Laravel routes and FormRequest schemas into the route policy AIWAF loads (manifest_path), or check that file against them';
 
     /** At most this many differences or inference gaps are printed. */
     private const SHOWN = 20;
 
     public function handle(): int
     {
+        // The file the runtime loads, unless --output names another: a check of any other file
+        // could pass while the app runs with a stale one.
         $out = (string) $this->option('output');
+        if ($out === '') {
+            if ($this->input->hasParameterOption('--output', true)) {
+                // An empty --output (often an unset variable in CI) must not quietly check another file.
+                $this->error('--output is empty. Pass a manifest path, or leave out --output to use the one AIWAF loads at runtime.');
+                return 1;
+            }
+            $out = (string) Config::toRuntimeConfig()->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH);
+        }
+        $out = self::manifestFile($out);
         [$manifest, $gaps] = $this->buildPolicy();
         $errors = PathManifest::validateManifest($manifest);
 
@@ -42,10 +55,30 @@ class AiwafInitCommand extends Command
             }
             return 1;
         }
-        PathManifest::writeManifest($manifest, $out);
+        try {
+            PathManifest::writeManifest($manifest, $out);
+        } catch (\RuntimeException $e) {
+            $this->error($e->getMessage() . '. Pass --output to write the policy somewhere else.');
+            return 1;
+        }
         $this->info('Wrote ' . count($manifest['routes']) . ' routes to ' . $out);
         $this->printGaps($gaps, 'their schemas may leave out fields they read');
         return 0;
+    }
+
+    /**
+     * Where a relative manifest path is, found the way the runtime finds it (PathManifest::resolvePath:
+     * the current folder, then the project root), and for a file that doesn't exist yet, in the
+     * project root, where the runtime looks when its own folder (often public/) has none. Writing,
+     * checking and messages all use this one path.
+     */
+    private static function manifestFile(string $path): string
+    {
+        $resolved = PathManifest::resolvePath($path);
+        if (PathManifest::isAbsolutePath($path) || is_file($resolved)) {
+            return $resolved;
+        }
+        return Paths::projectRoot() . '/' . $path;
     }
 
     /**
