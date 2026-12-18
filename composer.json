@@ -2,7 +2,7 @@
     "name": "aayushgauba/aiwaf",
     "description": "Adaptive Intelligent Web Application Firewall for PHP",
     "type": "library",
-    "license": "Elastic-2.0",
+    "license": "Apache-2.0",
     "authors": [
       {
         "name": "Aayush Gauba",

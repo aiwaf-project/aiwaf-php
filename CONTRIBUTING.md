@@ -4,7 +4,7 @@ Thank you for contributing to AIWAF PHP (`aayushgauba/aiwaf`).
 
 ## Licensing
 
-New contributions to ELv2-covered code are submitted under the Elastic License 2.0 in `LICENSE` unless another applicable license is explicitly documented and accepted. Contributors retain their copyrights; submission is not a copyright assignment. Identify third-party material and preserve its license and attribution. Historical MIT contributions and the IPinfo Lite database retain the terms in `NOTICE`. Release artifacts must include `LICENSE`, `NOTICE`, and `licenses/`. Do not replace previously published MIT artifacts with differently licensed copies at the same version.
+New contributions are submitted under the Apache License, Version 2.0 in `LICENSE` (as its section 5 provides) unless another applicable license is explicitly documented and accepted. Contributors retain their copyrights; submission is not a copyright assignment. Identify third-party material and preserve its license and attribution. Historical MIT contributions and the IPinfo Lite database retain the terms in `NOTICE`. Release artifacts must include `LICENSE`, `NOTICE`, and `licenses/`. Do not replace previously published MIT artifacts with differently licensed copies at the same version.
 
 ## Repository layout
 
@@ -62,5 +62,5 @@ composer run validate-all
 ## Releases
 
 - Release versions and Git tags must match `CHANGELOG.md` and `composer.json`.
-- Never republish or replace an existing MIT-licensed version tag with Elastic License 2.0 contents; increment to a new version for ELv2 releases.
+- Never republish or replace an existing version tag with differently licensed contents; release a new version instead.
 - Preserve `LICENSE`, `NOTICE`, and `licenses/` in published release archives.

@@ -3,18 +3,18 @@ AIWAF licensing and third-party notices
 Copyright (c) 2025 Aayush Gauba
 Copyright (c) 2026 AIWAF
 
-AIWAF offers original project material in this checkout under the unmodified
-Elastic License 2.0 in LICENSE (SPDX: Elastic-2.0), with the separate licenses
+AIWAF offers original project material in this checkout under the Apache
+License, Version 2.0 in LICENSE (SPDX: Apache-2.0), with the separate licenses
 below. AIWAF is the business name; these terms license only rights held by or
 licensed to its operator.
 
-Historical MIT rights
----------------------
-Previously distributed MIT copies retain their MIT permissions. This change
-does not retroactively change existing releases. The previous copyright and
-MIT text is preserved in licenses/MIT.txt. Its inclusion preserves historical
-rights and the contributions below, rather than offering all new material
-under MIT. Use a previously unpublished version for any ELv2 package release.
+Earlier terms
+-------------
+Previously distributed MIT copies retain their MIT permissions, and copies
+obtained while this repository was under the Elastic License 2.0 keep those
+terms; this change does not retroactively change them. The same material is
+now offered under Apache-2.0 as well. The previous copyright and MIT text is
+preserved in licenses/MIT.txt.
 
 IPinfo Lite database
 --------------------
@@ -24,8 +24,8 @@ License: Creative Commons Attribution-ShareAlike 4.0 International
 (SPDX: CC-BY-SA-4.0).
 Terms: https://creativecommons.org/licenses/by-sa/4.0/legalcode
 The database is src/geolock/ipinfo_lite.mmdb in the repository. AIWAF copies it
-without modifying its data. ELv2 restrictions do not apply to this separately
-licensed database. Preserve attribution and the applicable terms when
+without modifying its data. LICENSE does not apply to this separately licensed
+database. Preserve attribution and the applicable terms when
 redistributing it; adaptations remain subject to ShareAlike requirements.
 
 Other third-party material
