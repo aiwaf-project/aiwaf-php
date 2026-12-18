@@ -156,6 +156,10 @@ final class StorageBackend
                 ];
                 $extendedInfo = $info;
             }
+            if (!$useReputation && $effectiveDuration === null) {
+                // Without reputation, null means permanent, as in the other backends; the CSV store spells that 0.
+                $effectiveDuration = 0;
+            }
             $csv->blockIp($ip, $reason, $extendedInfo, $effectiveDuration);
             return;
         }

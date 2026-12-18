@@ -6,6 +6,7 @@ use AIWAF\Attributes\AiwafExcept;
 use AIWAF\Attributes\AiwafExempt;
 use AIWAF\Attributes\AiwafOnly;
 use AIWAF\Attributes\AiwafRateLimit;
+use AIWAF\Attributes\AiwafRequire;
 use ReflectionClass;
 use ReflectionFunction;
 use ReflectionFunctionAbstract;
@@ -19,7 +20,7 @@ final class RouteAttributeResolver
 {
     /**
      * @param mixed $controller Controller spec ("Class::method", "Class@method", [$obj, "method"], Closure, callable)
-     * @return array{exempt:bool, exempt_reason:?string, rate_limit:?array<string, int>, only:?array<int, string>, except:array<int, string>}
+     * @return array{exempt:bool, exempt_reason:?string, rate_limit:?array<string, int>, only:?array<int, string>, except:array<int, string>, require:array<int, string>}
      */
     public static function resolveController($controller): array
     {
@@ -29,6 +30,7 @@ final class RouteAttributeResolver
             'rate_limit' => null,
             'only' => null,
             'except' => [],
+            'require' => [],
         ];
 
         $classRef = null;
@@ -131,6 +133,11 @@ final class RouteAttributeResolver
                     $result['except'],
                     array_map([self::class, 'normalizeMiddlewareName'], $instance->middlewares)
                 )));
+            } elseif ($name === AiwafRequire::class && $instance instanceof AiwafRequire) {
+                $result['require'] = array_values(array_unique(array_merge(
+                    $result['require'],
+                    array_map([self::class, 'normalizeMiddlewareName'], $instance->middlewares)
+                )));
             }
         }
     }
@@ -176,6 +183,16 @@ final class RouteAttributeResolver
             if ($items !== []) {
                 $result['except'] = array_values(array_unique(array_merge(
                     $result['except'],
+                    array_map([self::class, 'normalizeMiddlewareName'], $items)
+                )));
+            }
+        }
+
+        if (preg_match('/@aiwaf-require\s+([^\r\n]+)/i', $doc, $m) === 1) {
+            $items = array_filter(array_map('trim', preg_split('/[,\s]+/', trim($m[1])) ?: []));
+            if ($items !== []) {
+                $result['require'] = array_values(array_unique(array_merge(
+                    $result['require'],
                     array_map([self::class, 'normalizeMiddlewareName'], $items)
                 )));
             }

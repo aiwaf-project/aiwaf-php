@@ -20,8 +20,17 @@ final class InputSources
         if ($openApi !== false && trim($openApi) !== '' && is_file($openApi)) {
             $sources['openapi'] = self::loadOpenApi($openApi);
         }
+        // Read the file the recorder writes: AIWAF_RECORDED_INPUTS_PATH, a path in
+        // AIWAF_RECORD_INPUTS, or the default in the runtime folder.
         $recorded = getenv('AIWAF_RECORDED_INPUTS_PATH');
-        if ($recorded !== false && trim($recorded) !== '' && is_file($recorded)) {
+        if ($recorded === false || trim($recorded) === '') {
+            $recorded = InputRecorder::destination('1');
+            $setting = InputRecorder::destination();
+            if ($setting !== null) {
+                $recorded = $setting;
+            }
+        }
+        if (is_string($recorded) && trim($recorded) !== '' && is_file($recorded)) {
             $sources['recorded'] = self::loadRecordedInputs($recorded);
         }
         $declared = getenv('AIWAF_DECLARED_INPUTS_PATH');
@@ -133,7 +142,7 @@ final class InputSources
             return [];
         }
         $records = json_decode($raw, true);
-        if (is_array($records) && isset($records['path'])) {
+        if (is_array($records) && (isset($records['path']) || isset($records['route']))) {
             $records = [$records];
         } elseif (!is_array($records)) {
             $records = [];
@@ -151,10 +160,14 @@ final class InputSources
 
         $routes = [];
         foreach ($records as $record) {
-            if (!is_array($record) || empty($record['path'])) {
+            if (!is_array($record)) {
                 continue;
             }
-            $normPath = Exemptions::normalizePath((string) $record['path'], null);
+            $rawPath = $record['path'] ?? ($record['route'] ?? null);
+            if (!is_string($rawPath) || $rawPath === '') {
+                continue;
+            }
+            $normPath = Exemptions::normalizePath($rawPath, null);
             $method = strtoupper((string) ($record['method'] ?? 'GET'));
             if (!isset($routes[$normPath])) {
                 $routes[$normPath] = [
@@ -163,6 +176,19 @@ final class InputSources
                     'inputs_types_by_location' => [],
                 ];
             }
+
+            // Support Python's {"route", "method", "key"} format alongside PHP's {"path", "method", "query", "body"} format.
+            if (isset($record['key']) && is_string($record['key']) && $record['key'] !== '') {
+                $key = $record['key'];
+                if ($key === '*') {
+                    $routes[$normPath]['inputs_complete'] = false;
+                } else {
+                    $routes[$normPath]['inputs'][$key] = self::mergeKind($routes[$normPath]['inputs'][$key] ?? null, 'text');
+                    $routes[$normPath]['inputs_by_method'][$method][] = $key;
+                }
+                continue;
+            }
+
             foreach (['query' => (array) ($record['query'] ?? []), 'body' => (array) ($record['body'] ?? [])] as $loc => $values) {
                 foreach ($values as $name => $val) {
                     $name = (string) $name;

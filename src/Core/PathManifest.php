@@ -344,7 +344,7 @@ class PathManifest
         }
 
         foreach ((array) ($report['inputs'] ?? []) as $entry) {
-            if (!is_array($entry)) {
+            if (!is_array($entry) || !($entry['has_inputs'] ?? true)) {
                 continue;
             }
             foreach (self::routesForEntry($entry, $routes) as $routePath) {

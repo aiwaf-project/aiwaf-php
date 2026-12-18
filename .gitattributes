@@ -5,5 +5,4 @@
 /tools/** export-ignore
 /.dockerignore export-ignore
 /phpunit.xml export-ignore
-/PYTHON_PARITY.md export-ignore
 /phpunit export-ignore

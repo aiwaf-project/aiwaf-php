@@ -288,7 +288,8 @@ final class InjectionAnalysis
                 $scope['stmts'],
                 $project,
                 $scope['class'] ?? null,
-                false
+                false,
+                $scope['attr_groups'] ?? []
             );
             $res = $analyzer->run();
             foreach ($res['findings'] as $f) {
@@ -327,6 +328,7 @@ final class InjectionAnalysis
                         'class' => $fqcn,
                         'params' => $node->params,
                         'stmts' => $node->stmts ?? [],
+                        'attr_groups' => $node->attrGroups,
                     ];
                 } elseif ($node instanceof Node\Stmt\Function_) {
                     $scopes[] = [
@@ -334,6 +336,7 @@ final class InjectionAnalysis
                         'class' => null,
                         'params' => $node->params,
                         'stmts' => $node->stmts,
+                        'attr_groups' => $node->attrGroups,
                     ];
                 } elseif ($classPrefix === '') {
                     $topStmts[] = $node;
@@ -416,10 +419,13 @@ final class ScopeAnalyzer
     /** @var array<int, int> */
     private array $returnParams = [];
     private bool $returnsRequestTaint = false;
+    /** @var array<int, Node\AttributeGroup> */
+    private array $attrGroups = [];
 
     /**
      * @param array<int, Node\Param> $params
      * @param array<int, Node> $stmts
+     * @param array<int, Node\AttributeGroup> $attrGroups
      */
     public function __construct(
         string $file,
@@ -428,7 +434,8 @@ final class ScopeAnalyzer
         array $stmts,
         ?ProjectIndex $project = null,
         ?string $currentClass = null,
-        bool $summaryMode = false
+        bool $summaryMode = false,
+        array $attrGroups = []
     ) {
         $this->file = $file;
         $this->function = $function;
@@ -437,6 +444,7 @@ final class ScopeAnalyzer
         $this->project = $project;
         $this->currentClass = $currentClass;
         $this->summaryMode = $summaryMode;
+        $this->attrGroups = $attrGroups;
     }
 
     /**
@@ -531,16 +539,30 @@ final class ScopeAnalyzer
 
         $this->walkStatements($this->stmts);
 
+        $inferredMethods = MethodInference::inferFromAst($this->params, $this->stmts, $this->attrGroups);
+        $declarations = RequestDeclarations::extractFromAst(
+            $this->params,
+            $this->stmts,
+            $inferredMethods !== [] ? $inferredMethods : ['POST']
+        );
+
+        // Only a scope that reads inputs (or gives up on reading them) gets an input schema. Method
+        // and media-type hints ride along without one: an empty, complete schema would mean
+        // "accepts no parameters" and make enforcement reject every parameter on the route.
+        $hasInputs = $this->inputTypes !== [] || $this->incomplete !== [];
         $inputsSummary = null;
-        if ($this->inputTypes !== [] || $this->incomplete !== []) {
+        if ($hasInputs || $inferredMethods !== [] || $declarations !== []) {
             $inputsSummary = [
                 'file' => $this->file,
                 'function' => $this->function,
+                'has_inputs' => $hasInputs,
                 'inputs' => $this->inputTypes,
                 'inputs_complete' => $this->incomplete === [],
                 'inputs_incomplete' => $this->incomplete,
                 'inputs_types_by_location' => $this->locationTypes,
                 'inputs_nested' => $this->nestedKeys,
+                'inferred_methods' => $inferredMethods,
+                'request_declarations' => $declarations,
             ];
         }
 

@@ -121,6 +121,7 @@ final class RuntimeConfig
             'AIWAF_HONEYPOT_MAX_PAGE_TIME' => ['honeypot.max_page_time', 'float'],
             'AIWAF_HONEYPOT_STATE_DIR' => ['honeypot.state_dir', 'string'],
             'AIWAF_HONEYPOT_BACKEND' => ['honeypot.backend', 'string'],
+            'AIWAF_HONEYPOT_FIELD_NAME' => ['honeypot.field_name', 'string'],
             'AIWAF_GEO_BLOCK_ENABLED' => ['geo_block.enabled', 'bool'],
             'AIWAF_GEO_ALLOW_COUNTRIES' => ['geo_block.allow_countries', 'list'],
             'AIWAF_GEO_BLOCK_COUNTRIES' => ['geo_block.block_countries', 'list'],
@@ -325,6 +326,7 @@ final class RuntimeConfig
                 'max_page_time' => 240,
                 'state_dir' => Paths::resource('honeypot_timing'),
                 'backend' => 'file',
+                'field_name' => 'aiwaf_honeytrap',
             ],
             'geo_block' => [
                 'enabled' => false,

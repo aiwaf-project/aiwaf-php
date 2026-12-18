@@ -16,10 +16,11 @@ final class Telemetry
     /** @var array<string, int> */
     private static array $ruleCounts = [];
 
-    public static function countRuntimeRule(string $rule, string $framework = 'php'): void
+    public static function countRuntimeRule(string $rule, string $framework = 'php', string $mode = 'block'): void
     {
         $key = $framework . ':' . $rule;
         self::$ruleCounts[$key] = (self::$ruleCounts[$key] ?? 0) + 1;
+        TelemetryHook::countRuntimeRule($rule, $framework, $mode);
     }
 
     /**

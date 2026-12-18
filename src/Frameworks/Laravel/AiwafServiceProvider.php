@@ -36,6 +36,16 @@ class AiwafServiceProvider extends ServiceProvider
             }
         }
 
+        if ($this->app !== null && method_exists($this->app, 'bound') && $this->app->bound('blade.compiler')) {
+            $blade = $this->app->make('blade.compiler');
+            if (is_object($blade) && method_exists($blade, 'directive')) {
+                // @aiwafHoneypot or @aiwafHoneypot(['class' => 'x']): the field name comes from configuration.
+                $blade->directive('aiwafHoneypot', static function (string $expression = ''): string {
+                    return '<?php echo \\AIWAF\\HoneypotChecker::renderField(' . (trim($expression) !== '' ? $expression : '[]') . '); ?>';
+                });
+            }
+        }
+
         $isConsole = $this->app !== null && method_exists($this->app, 'runningInConsole')
             ? (bool) $this->app->runningInConsole()
             : PHP_SAPI === 'cli';

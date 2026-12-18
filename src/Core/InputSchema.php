@@ -203,20 +203,35 @@ final class InputSchema
 
         foreach ($routes as $path => &$entry) {
             $view = strtolower((string) ($entry['view'] ?? ''));
-            if ($view === '') {
-                continue;
-            }
-            $schema = $byView[$view] ?? null;
-            if ($schema === null) {
-                $shortView = strpos($view, '\\') !== false ? substr($view, strrpos($view, '\\') + 1) : $view;
-                $schema = $byView[$shortView] ?? null;
+            $schema = null;
+            if ($view !== '') {
+                $schema = $byView[$view] ?? null;
+                if ($schema === null) {
+                    $shortView = strpos($view, '\\') !== false ? substr($view, strrpos($view, '\\') + 1) : $view;
+                    $schema = $byView[$shortView] ?? null;
+                }
             }
             if ($schema !== null) {
-                $entry['inputs'] = (array) ($schema['inputs'] ?? []);
-                $entry['inputs_complete'] = (bool) ($schema['inputs_complete'] ?? true);
-                $entry['inputs_incomplete'] = (array) ($schema['inputs_incomplete'] ?? []);
-                $entry['inputs_types_by_location'] = (array) ($schema['inputs_types_by_location'] ?? []);
-                $entry['inputs_nested'] = (array) ($schema['inputs_nested'] ?? []);
+                if ($schema['has_inputs'] ?? true) {
+                    $entry['inputs'] = (array) ($schema['inputs'] ?? []);
+                    $entry['inputs_complete'] = (bool) ($schema['inputs_complete'] ?? true);
+                    $entry['inputs_incomplete'] = (array) ($schema['inputs_incomplete'] ?? []);
+                    $entry['inputs_types_by_location'] = (array) ($schema['inputs_types_by_location'] ?? []);
+                    $entry['inputs_nested'] = (array) ($schema['inputs_nested'] ?? []);
+                }
+                if (!empty($schema['inferred_methods']) && is_array($schema['inferred_methods'])) {
+                    $entry['inferred_methods'] = $schema['inferred_methods'];
+                }
+                if (!empty($schema['request_declarations']) && is_array($schema['request_declarations'])) {
+                    $entry['request_declarations'] = $schema['request_declarations'];
+                }
+            } elseif (empty($entry['methods'])) {
+                // A guess from words in the path is a hint only. Writing it to 'methods' would make
+                // runtime method validation reject GET on pages like /blog/post/hello or /user/edit.php.
+                $hinted = MethodInference::hintedMethodsFromPath((string) $path);
+                if ($hinted !== []) {
+                    $entry['inferred_methods'] = $hinted;
+                }
             }
         }
         unset($entry);

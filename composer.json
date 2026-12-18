@@ -2,7 +2,7 @@
     "name": "aayushgauba/aiwaf",
     "description": "Adaptive Intelligent Web Application Firewall for PHP",
     "type": "library",
-    "license": "MIT",
+    "license": "Elastic-2.0",
     "authors": [
       {
         "name": "Aayush Gauba",
@@ -33,6 +33,17 @@
     "autoload-dev": {
       "psr-4": {
         "AIWAF\\Tests\\": "tests/"
+      }
+    },
+    "bin": [
+      "bin/aiwaf",
+      "bin/aiwaf-detect"
+    ],
+    "extra": {
+      "laravel": {
+        "providers": [
+          "AIWAF\\Frameworks\\Laravel\\AiwafServiceProvider"
+        ]
       }
     },
     "archive": {

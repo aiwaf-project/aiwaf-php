@@ -22,49 +22,128 @@ if (!$loaded) {
 
 use AIWAF\AIWAF;
 use AIWAF\Config;
+use AIWAF\Core\BlocklistMigration;
 use AIWAF\Core\GeoIP;
 use AIWAF\Core\InjectionAnalysis;
 use AIWAF\Core\InputSchema;
 use AIWAF\Core\InputSources;
+use AIWAF\Core\LogAnalyzer;
+use AIWAF\Core\MiddlewarePlan;
 use AIWAF\Core\PathManifest;
+use AIWAF\Core\PolicyBundle;
 use AIWAF\Core\PolicyCsvStorage;
+use AIWAF\Core\RouteShell;
+use AIWAF\Core\StorageBackend;
 use AIWAF\Core\StorageSchema;
 use AIWAF\Core\Telemetry;
+use AIWAF\Core\TelemetryHook;
 use AIWAF\DynamicKeywordManager;
 use AIWAF\IPBlocker;
 
-$command = $argv[1] ?? 'help';
-$args = array_slice($argv, 2);
-
+/**
+ * Parse flags supporting both --key=value and --key value for value options.
+ *
+ * @param array<int, string> $args
+ * @return array{0:array<string, mixed>, 1:array<int, string>}
+ */
 function parseCliFlags(array $args): array
 {
+    $valueFlags = [
+        'data-dir', 'format', 'output', 'baseline', 'manifest', 'framework',
+        'source', 'reason', 'log', 'file', 'db', 'duration', 'path', 'type',
+    ];
     $flags = [];
     $positional = [];
-    foreach ($args as $arg) {
+    $count = count($args);
+
+    for ($i = 0; $i < $count; $i++) {
+        $arg = $args[$i];
         if (strpos($arg, '--') === 0) {
             $eq = strpos($arg, '=');
             if ($eq !== false) {
                 $flags[substr($arg, 2, $eq - 2)] = substr($arg, $eq + 1);
             } else {
-                $flags[substr($arg, 2)] = true;
+                $key = substr($arg, 2);
+                if (in_array($key, $valueFlags, true) && isset($args[$i + 1]) && strpos($args[$i + 1], '--') !== 0) {
+                    $flags[$key] = $args[++$i];
+                } else {
+                    $flags[$key] = true;
+                }
             }
         } else {
             $positional[] = $arg;
         }
     }
+
     return [$flags, $positional];
 }
 
+function resolveDataDir(array $flags): string
+{
+    if (!empty($flags['data-dir']) && is_string($flags['data-dir'])) {
+        putenv('AIWAF_DATA_DIR=' . $flags['data-dir']);
+        return $flags['data-dir'];
+    }
+    return getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR;
+}
+
+function describeNativeSetup(string $framework, string $profile): string
+{
+    $cfg = Config::toRuntimeConfig();
+    $ordered = [
+        'header_validation',
+        'ip_keyword_block',
+        'geo_block',
+        'ai_anomaly',
+        'rate_limit',
+        'uuid_tamper',
+        'honeypot',
+        'logging_middleware',
+    ];
+    $plan = MiddlewarePlan::planEnabledMiddlewares(
+        $ordered,
+        null,
+        null,
+        (string) ($cfg->get('logging_middleware.log_dir', '')),
+        (bool) $cfg->get('geo_block.enabled', false),
+        (array) $cfg->get('geo_block.block_countries', []),
+        StorageBackend::resolve($cfg)->readGeoBlockedCountries()
+    );
+    return sprintf(
+        "Native setup (%s, profile=%s): active middlewares [%s]",
+        $framework,
+        $profile,
+        implode(', ', $plan)
+    );
+}
+
+// Extract global flags before command so `bin/aiwaf --data-dir=... list` and `bin/aiwaf list --data-dir=...` both work.
+[$globalFlags, $allPositional] = parseCliFlags(array_slice($argv, 1));
+$command = $allPositional[0] ?? 'help';
+$subPositional = array_slice($allPositional, 1);
+
+if ($command === 'blacklist') {
+    $command = 'blocklist';
+} elseif ($command === 'whitelist') {
+    $command = 'allowlist';
+}
+
+$dataDir = resolveDataDir($globalFlags);
+
 switch ($command) {
     case 'audit':
-        [$flags, $positional] = parseCliFlags($args);
-        $target = $positional[0] ?? '.';
-        $format = strtolower((string) ($flags['format'] ?? 'text'));
-        $includeTests = !empty($flags['include-tests']);
-        $failOnFindings = !empty($flags['fail-on-findings']);
-        $outputPath = is_string($flags['output'] ?? null) ? $flags['output'] : null;
-        $manifestPath = is_string($flags['manifest'] ?? null) ? $flags['manifest'] : null;
-        $baselinePath = is_string($flags['baseline'] ?? null) ? $flags['baseline'] : null;
+        $target = $subPositional[0] ?? '.';
+        $format = strtolower((string) ($globalFlags['format'] ?? 'text'));
+        $includeTests = !empty($globalFlags['include-tests']);
+        $failOnFindings = !empty($globalFlags['fail-on-findings']);
+        $outputPath = is_string($globalFlags['output'] ?? null) ? $globalFlags['output'] : null;
+        $manifestPath = is_string($globalFlags['manifest'] ?? null) ? $globalFlags['manifest'] : null;
+        $baselinePath = is_string($globalFlags['baseline'] ?? null) ? $globalFlags['baseline'] : null;
+        if (array_key_exists('manifest', $globalFlags) && $manifestPath === null
+            || array_key_exists('baseline', $globalFlags) && $baselinePath === null) {
+            fwrite(STDERR, "--manifest and --baseline need a path.\n");
+            exit(2);
+        }
 
         try {
             $report = InjectionAnalysis::analyzePath($target, $includeTests);
@@ -75,6 +154,17 @@ switch ($command) {
                     exit(2);
                 }
                 $report = InjectionAnalysis::applyBaseline($report, $baseline);
+            }
+
+            $manifestCounts = null;
+            if ($manifestPath !== null) {
+                $manifest = PathManifest::loadManifest($manifestPath);
+                if ($manifest === null) {
+                    fwrite(STDERR, "Manifest not found: $manifestPath\n");
+                    exit(2);
+                }
+                $manifestCounts = PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+                PathManifest::writeManifest($manifest, $manifestPath);
             }
         } catch (\Throwable $e) {
             fwrite(STDERR, $e->getMessage() . "\n");
@@ -90,69 +180,90 @@ switch ($command) {
         }
 
         if ($outputPath !== null) {
-            file_put_contents($outputPath, $rendered . "\n");
+            $outDir = dirname($outputPath);
+            if (!is_dir($outDir)) {
+                mkdir($outDir, 0777, true);
+            }
+            file_put_contents($outputPath, $rendered . PHP_EOL);
         } else {
-            echo $rendered . "\n";
+            echo $rendered . PHP_EOL;
         }
 
-        if ($manifestPath !== null) {
-            $manifest = PathManifest::loadManifest($manifestPath);
-            if ($manifest === null) {
-                fwrite(STDERR, "Manifest not found: $manifestPath\n");
-                exit(2);
-            }
-            $counts = PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
-            PathManifest::writeManifest($manifest, $manifestPath);
-            echo sprintf(
+        if ($manifestCounts !== null) {
+            // Keep stdout parseable when it carries the JSON or SARIF report.
+            fwrite($outputPath === null && $format !== 'text' ? STDERR : STDOUT, sprintf(
                 "Updated %s (routes=%d, linked=%d, unlinked=%d)\n",
                 $manifestPath,
-                $counts['routes'],
-                $counts['linked'],
-                $counts['unlinked']
-            );
+                $manifestCounts['routes'],
+                $manifestCounts['linked'],
+                $manifestCounts['unlinked']
+            ));
         }
-
         exit($failOnFindings && !empty($report['findings']) ? 1 : 0);
 
     case 'init':
-        [$flags, $positional] = parseCliFlags($args);
-        $framework = (string) ($flags['framework'] ?? 'auto');
-        $source = (string) ($flags['source'] ?? '.');
-        $output = (string) ($flags['output'] ?? PathManifest::DEFAULT_MANIFEST_PATH);
-        $noAudit = !empty($flags['no-audit']);
+        $initRun = TelemetryHook::beginInitRun('init');
+        $framework = (string) ($globalFlags['framework'] ?? 'auto');
+        $source = (string) ($globalFlags['source'] ?? ($subPositional[0] ?? '.'));
+        $output = (string) ($globalFlags['output'] ?? PathManifest::DEFAULT_MANIFEST_PATH);
+        $noAudit = !empty($globalFlags['no-audit']);
+        $noNative = !empty($globalFlags['no-native']);
 
-        $routes = InputSchema::discoverRoutes($source, $framework);
-        if ($routes === []) {
-            fwrite(STDERR, "No routes found in $source; $output was not written.\n");
-            exit(1);
-        }
+        try {
+            $routes = InputSchema::discoverRoutes($source, $framework);
+            if ($routes === []) {
+                $initRun->stage = TelemetryHook::STAGE_WRITE;
+                $initRun->finish(false);
+                fwrite(STDERR, "No routes found in $source; $output was not written.\n");
+                exit(1);
+            }
 
-        $resolvedFw = $framework === 'auto'
-            ? (is_dir($source . '/routes') ? 'laravel' : (is_dir($source . '/config/routes') ? 'symfony' : 'php'))
-            : $framework;
-        $manifest = PathManifest::buildManifest($resolvedFw, $routes);
-        if (!$noAudit) {
-            $report = InjectionAnalysis::analyzePath($source, false);
-            PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+            $initRun->stage = TelemetryHook::STAGE_FRAMEWORK;
+            $resolvedFw = $framework === 'auto'
+                ? (is_dir($source . '/routes') ? 'laravel' : (is_dir($source . '/config/routes') ? 'symfony' : 'php'))
+                : $framework;
+            $initRun->framework = $resolvedFw;
+
+            $initRun->stage = TelemetryHook::STAGE_BUILD;
+            $manifest = PathManifest::buildManifest($resolvedFw, $routes);
+            if (!$noAudit) {
+                $initRun->stage = TelemetryHook::STAGE_AUDIT;
+                $report = InjectionAnalysis::analyzePath($source, false);
+                $routes = InputSchema::enrichRoutesWithAst($routes, $report);
+                $manifest = PathManifest::buildManifest($resolvedFw, $routes);
+                PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+            }
+            $initRun->manifest = $manifest;
+            $initRun->stage = TelemetryHook::STAGE_WRITE;
+            PathManifest::writeManifest($manifest, $output);
+            $initRun->stage = TelemetryHook::STAGE_AFTER_WRITE;
+            echo "Generated $output\n";
+            echo "Framework: " . $manifest['framework'] . "\n";
+            echo "Routes: " . count($manifest['routes']) . "\n";
+            echo "Context hash: " . $manifest['context_hash'] . "\n";
+            echo "Policy hash: " . $manifest['policy_hash'] . "\n";
+            if (!$noNative) {
+                $runtimeCfg = Config::toRuntimeConfig();
+                echo describeNativeSetup((string) $manifest['framework'], (string) $runtimeCfg->get('profile', 'balanced')) . "\n";
+            }
+        } catch (\Throwable $e) {
+            // Report which step failed (when telemetry is on), then fail cleanly.
+            $initRun->finish(false, $e);
+            fwrite(STDERR, 'aiwaf init failed: ' . $e->getMessage() . "\n");
+            exit(2);
         }
-        PathManifest::writeManifest($manifest, $output);
-        echo "Generated $output\n";
-        echo "Framework: " . $manifest['framework'] . "\n";
-        echo "Routes: " . count($manifest['routes']) . "\n";
-        echo "Context hash: " . $manifest['context_hash'] . "\n";
-        echo "Policy hash: " . $manifest['policy_hash'] . "\n";
+        $initRun->finish(true);
         break;
 
     case 'diagnose':
-        [$flags] = parseCliFlags($args);
         $diag = Telemetry::diagnose(Config::toRuntimeConfig());
         echo json_encode($diag, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
         break;
 
     case 'list':
-        $what = $args[0] ?? 'all';
-        $dataDir = getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR;
-        $storage = is_dir($dataDir) ? new PolicyCsvStorage($dataDir) : null;
+        $what = strtolower((string) ($subPositional[0] ?? 'all'));
+        $storage = StorageBackend::resolve();
+        $csvStorage = is_dir($dataDir) ? new PolicyCsvStorage($dataDir) : null;
         $out = [];
         if ($what === 'all' || $what === 'blocklist' || $what === 'blacklist') {
             $out['blocklist'] = IPBlocker::getBlockedEntries();
@@ -161,50 +272,244 @@ switch ($command) {
             $out['keywords'] = DynamicKeywordManager::getKeywords();
         }
         if ($what === 'all' || $what === 'allowlist' || $what === 'whitelist') {
-            $out['allowlist'] = $storage ? $storage->readAllowlist() : [];
+            $out['allowlist'] = $storage->readAllowlist();
         }
         if ($what === 'all' || $what === 'geo') {
-            $out['geo_blocked_countries'] = $storage ? $storage->readGeoBlockedCountries() : [];
+            $out['geo_blocked_countries'] = $storage->readGeoBlockedCountries();
+        }
+        if ($what === 'all' || $what === 'exempt-paths' || $what === 'paths') {
+            $out['path_exemptions'] = $csvStorage ? $csvStorage->readPathExemptions() : [];
         }
         echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
         break;
 
+    case 'add':
+        $type = strtolower((string) ($subPositional[0] ?? ''));
+        $value = (string) ($subPositional[1] ?? '');
+        if ($type === '' || $value === '') {
+            fwrite(STDERR, "Usage: bin/aiwaf add <allowlist|blocklist|keyword> <value> [--reason=...]\n");
+            exit(1);
+        }
+        $store = StorageBackend::resolve();
+        if ($type === 'allowlist' || $type === 'whitelist') {
+            $store->updateExemption('add', $value);
+            echo "Added $value to allowlist.\n";
+        } elseif ($type === 'blocklist' || $type === 'blacklist') {
+            $reason = is_string($globalFlags['reason'] ?? null) ? $globalFlags['reason'] : 'Manual block via CLI';
+            $duration = isset($globalFlags['duration']) && is_numeric($globalFlags['duration']) ? (int) $globalFlags['duration'] : null;
+            IPBlocker::blockIp($value, $reason, $duration);
+            echo "Added $value to blocklist.\n";
+        } elseif ($type === 'keyword' || $type === 'keywords') {
+            DynamicKeywordManager::addKeywords([$value]);
+            echo "Added keyword '$value'.\n";
+        } else {
+            fwrite(STDERR, "Unknown list type '$type'. Expected allowlist, blocklist, or keyword.\n");
+            exit(1);
+        }
+        break;
+
+    case 'remove':
+        $type = strtolower((string) ($subPositional[0] ?? ''));
+        $value = (string) ($subPositional[1] ?? '');
+        if ($type === '' || $value === '') {
+            fwrite(STDERR, "Usage: bin/aiwaf remove <allowlist|blocklist|keyword> <value>\n");
+            exit(1);
+        }
+        $store = StorageBackend::resolve();
+        if ($type === 'allowlist' || $type === 'whitelist') {
+            $store->updateExemption('remove', $value);
+            echo "Removed $value from allowlist.\n";
+        } elseif ($type === 'blocklist' || $type === 'blacklist') {
+            IPBlocker::unblockIp($value);
+            echo "Removed $value from blocklist.\n";
+        } elseif ($type === 'keyword' || $type === 'keywords') {
+            DynamicKeywordManager::removeKeywords([$value]);
+            echo "Removed keyword '$value'.\n";
+        } else {
+            fwrite(STDERR, "Unknown list type '$type'. Expected allowlist, blocklist, or keyword.\n");
+            exit(1);
+        }
+        break;
+
+    case 'exempt-path':
+        $action = strtolower((string) ($subPositional[0] ?? 'list'));
+        $targetPath = (string) ($subPositional[1] ?? '');
+        $csvStorage = new PolicyCsvStorage($dataDir);
+        if ($action === 'add' && $targetPath !== '') {
+            $reason = is_string($globalFlags['reason'] ?? null) ? $globalFlags['reason'] : 'CLI exemption';
+            $csvStorage->updatePathExemption($targetPath, $reason, false);
+            echo "Added path exemption: $targetPath\n";
+        } elseif (($action === 'remove' || $action === 'delete') && $targetPath !== '') {
+            $csvStorage->updatePathExemption($targetPath, '', true);
+            echo "Removed path exemption: $targetPath\n";
+        } else {
+            echo json_encode($csvStorage->readPathExemptions(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        }
+        break;
+
+    case 'route-shell':
+        $framework = (string) ($globalFlags['framework'] ?? 'auto');
+        $source = (string) ($globalFlags['source'] ?? ($subPositional[0] ?? '.'));
+        $routesMap = InputSchema::discoverRoutes($source, $framework);
+        $manifestPath = (string) ($globalFlags['manifest'] ?? PathManifest::DEFAULT_MANIFEST_PATH);
+        $manifest = PathManifest::loadManifest($manifestPath);
+        if (is_array($manifest['routes'] ?? null)) {
+            $routesMap = array_merge($routesMap, $manifest['routes']);
+        }
+        $routePaths = array_keys($routesMap);
+        exit(RouteShell::run($routePaths, new PolicyCsvStorage($dataDir)));
+
+    case 'telemetry':
+        $sub = strtolower((string) ($subPositional[0] ?? 'status'));
+        if ($sub === 'on' || $sub === 'off') {
+            TelemetryHook::saveConsent($sub === 'on');
+            echo 'Telemetry ' . ($sub === 'on' ? 'enabled' : 'disabled') . ' (' . TelemetryHook::consentFile() . ").\n";
+        } elseif ($sub === 'flush') {
+            $sent = TelemetryHook::flushRuntimeCounts();
+            echo 'Sent ' . array_sum($sent) . " runtime rule counts.\n";
+        } elseif ($sub === 'status') {
+            echo json_encode([
+                'enabled' => TelemetryHook::hasConsent(),
+                'consent_file' => TelemetryHook::consentFile(),
+                'pending_counts_file' => TelemetryHook::spoolFile(),
+            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } else {
+            fwrite(STDERR, "Usage: bin/aiwaf telemetry <status|on|off|flush>\n");
+            exit(1);
+        }
+        break;
+
     case 'geo-block':
-        $action = $args[0] ?? 'list';
-        $code = strtoupper(trim((string) ($args[1] ?? '')));
-        $dataDir = getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR;
-        $storage = new PolicyCsvStorage($dataDir);
+    case 'geo':
+        $action = strtolower((string) ($subPositional[0] ?? 'list'));
+        $code = strtoupper(trim((string) ($subPositional[1] ?? '')));
+        $store = StorageBackend::resolve();
         if ($action === 'add' && $code !== '') {
-            $storage->updateCountry($code, false);
+            $store->updateCountry($code, false);
             echo "Added $code to geo blocklist.\n";
         } elseif ($action === 'remove' && $code !== '') {
-            $storage->updateCountry($code, true);
+            $store->updateCountry($code, true);
             echo "Removed $code from geo blocklist.\n";
         } else {
-            echo json_encode($storage->readGeoBlockedCountries(), JSON_PRETTY_PRINT) . "\n";
+            echo json_encode($store->readGeoBlockedCountries(), JSON_PRETTY_PRINT) . "\n";
+        }
+        break;
+
+    case 'blocked':
+        echo json_encode(IPBlocker::getBlockedEntries(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'clear':
+        foreach (IPBlocker::getBlockedIps() as $ip) {
+            IPBlocker::unblockIp($ip);
+        }
+        echo "Blocklist cleared.\n";
+        break;
+
+    case 'stats':
+    case 'status':
+        $cfg = Config::toRuntimeConfig();
+        $store = StorageBackend::resolve($cfg);
+        $modelInfo = LogAnalyzer::inspectModel();
+        $stats = [
+            'profile' => $cfg->get('profile', 'balanced'),
+            'storage_backend' => $store->getBackendName(),
+            'blocked_ips_count' => count($store->allBlockedIps()),
+            'allowlist_count' => count($store->readAllowlist()),
+            'dynamic_keywords_count' => count(DynamicKeywordManager::getKeywords()),
+            'geo_blocked_countries' => $store->readGeoBlockedCountries(),
+            'model_valid' => $modelInfo['valid'] ?? false,
+            'runtime_rule_counts' => Telemetry::getRuntimeRuleCounts(),
+        ];
+        echo json_encode($stats, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'logs':
+        $logTarget = (string) ($globalFlags['log'] ?? ($subPositional[0] ?? (Config::toRuntimeConfig()->get('logging_middleware.log_dir', 'aiwaf_logs'))));
+        echo json_encode(LogAnalyzer::summarizeLogs($logTarget), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'geo-summary':
+        $logTarget = (string) ($globalFlags['log'] ?? ($subPositional[0] ?? (Config::toRuntimeConfig()->get('logging_middleware.log_dir', 'aiwaf_logs'))));
+        $dbPath = is_string($globalFlags['db'] ?? null) ? $globalFlags['db'] : null;
+        echo json_encode(LogAnalyzer::summarizeGeoTraffic($logTarget, $dbPath), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'model':
+        $modelFile = is_string($globalFlags['file'] ?? null) ? $globalFlags['file'] : ($subPositional[0] ?? null);
+        $info = LogAnalyzer::inspectModel($modelFile);
+        echo json_encode($info, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        exit(!empty($info['valid']) ? 0 : 1);
+
+    case 'export':
+        $bundle = PolicyBundle::export(Config::toRuntimeConfig());
+        $json = json_encode($bundle, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        $outFile = is_string($globalFlags['output'] ?? null) ? $globalFlags['output'] : ($subPositional[0] ?? null);
+        if (is_string($outFile) && $outFile !== '') {
+            file_put_contents($outFile, $json);
+            echo "Exported policy bundle to $outFile\n";
+        } else {
+            echo $json;
+        }
+        break;
+
+    case 'import':
+        $inFile = is_string($globalFlags['file'] ?? null) ? $globalFlags['file'] : ($subPositional[0] ?? '');
+        if ($inFile === '' || !is_file($inFile)) {
+            fwrite(STDERR, "Usage: bin/aiwaf import <bundle.json>\n");
+            exit(1);
+        }
+        $decoded = json_decode((string) file_get_contents($inFile), true);
+        if (!is_array($decoded)) {
+            fwrite(STDERR, "Invalid JSON bundle in $inFile\n");
+            exit(1);
+        }
+        $counts = PolicyBundle::import($decoded, Config::toRuntimeConfig());
+        echo json_encode(['imported' => $counts], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        break;
+
+    case 'blocklist':
+        $sub = strtolower((string) ($subPositional[0] ?? 'list'));
+        if ($sub === 'migrate' || $sub === 'convert-legacy') {
+            $csvRes = is_dir($dataDir) ? BlocklistMigration::migrateCsvDirectory($dataDir) : ['total' => 0, 'legacy' => 0, 'migrated' => 0];
+            $storeRes = BlocklistMigration::migrateStorage(StorageBackend::resolve());
+            echo json_encode(['csv' => $csvRes, 'storage' => $storeRes], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } elseif ($sub === 'clear-legacy') {
+            $removed = BlocklistMigration::clearLegacyCsvEntries($dataDir);
+            echo "Removed $removed legacy CSV blocklist entries.\n";
+        } elseif ($sub === 'list') {
+            echo json_encode([
+                'entries' => IPBlocker::getBlockedEntries(),
+                'legacy_csv' => BlocklistMigration::listLegacyCsvEntries($dataDir),
+            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } else {
+            fwrite(STDERR, "Usage: bin/aiwaf blocklist <migrate|list|convert-legacy|clear-legacy>\n");
+            exit(1);
         }
         break;
 
     case 'reset':
-        [$flags] = parseCliFlags($args);
-        $resetAll = !empty($flags['all']) || (empty($flags['blocklist']) && empty($flags['keywords']));
-        if ($resetAll || !empty($flags['blocklist'])) {
+        $resetAll = !empty($globalFlags['all']) || (empty($globalFlags['blocklist']) && empty($globalFlags['keywords']));
+        if ($resetAll || !empty($globalFlags['blocklist'])) {
             foreach (IPBlocker::getBlockedIps() as $ip) {
                 IPBlocker::unblockIp($ip);
             }
             echo "Blocklist cleared.\n";
         }
-        if ($resetAll || !empty($flags['keywords'])) {
+        if ($resetAll || !empty($globalFlags['keywords'])) {
             DynamicKeywordManager::resetKeywords();
             echo "Dynamic keywords reset.\n";
         }
         break;
 
+    case 'detect':
     case 'train':
     case 'detect-and-train':
+        $disableAi = !empty($globalFlags['disable-ai']);
+        $forceAi = !empty($globalFlags['force-ai']) || $command !== 'detect';
         echo "Running AIWAF Anomaly Detection and Training...\n";
         $waf = new AIWAF();
-        $waf->detectAndTrain(false, true);
+        $waf->detectAndTrain($disableAi, $forceAi);
         $telemetry = $waf->getLastTrainingTelemetry();
         echo "Training complete.\n";
         echo "Rows parsed: " . ($telemetry['parsed_rows'] ?? 0) . "\n";
@@ -213,7 +518,7 @@ switch ($command) {
         break;
 
     case 'whois':
-        $ip = $argv[2] ?? null;
+        $ip = $subPositional[0] ?? null;
         if (!$ip) {
             echo "Usage: bin/aiwaf whois <ip>\n";
             exit(1);
@@ -229,40 +534,52 @@ switch ($command) {
         break;
 
     case 'block':
-        $ip = $argv[2] ?? null;
+        $ip = $subPositional[0] ?? null;
         if (!$ip) {
             echo "Usage: bin/aiwaf block <ip>\n";
             exit(1);
         }
-        IPBlocker::blockIp($ip, 'Manual block via CLI');
-        echo "IP $ip has been added to the blacklist.\n";
+        $reason = is_string($globalFlags['reason'] ?? null) ? $globalFlags['reason'] : 'Manual block via CLI';
+        IPBlocker::blockIp($ip, $reason);
+        echo "IP $ip has been added to the blocklist.\n";
         break;
 
     case 'unblock':
-        $ip = $argv[2] ?? null;
+        $ip = $subPositional[0] ?? null;
         if (!$ip) {
             echo "Usage: bin/aiwaf unblock <ip>\n";
             exit(1);
         }
         IPBlocker::unblockIp($ip);
-        echo "IP $ip has been removed from the blacklist.\n";
+        echo "IP $ip has been removed from the blocklist.\n";
         break;
 
     case 'help':
     default:
         echo "AIWAF CLI Management Tool\n";
-        echo "Usage: bin/aiwaf <command> [args]\n\n";
+        echo "Usage: bin/aiwaf [--data-dir=DIR] <command> [args]\n\n";
         echo "Commands:\n";
         echo "  init                 Discover routes, audit injection risks, and generate .aiwaf/paths.json.\n";
         echo "  audit [path]         Static source analysis for injection sinks (text, json, sarif).\n";
         echo "  diagnose             Print runtime configuration, manifest, model, and extension diagnostics.\n";
-        echo "  list [type]          List blocklist, allowlist, keywords, geo, or all.\n";
+        echo "  list [type]          List blocklist, allowlist, keywords, geo, exempt-paths, or all.\n";
+        echo "  add <type> <val>     Add entry to allowlist, blocklist, or keyword.\n";
+        echo "  remove <type> <val>  Remove entry from allowlist, blocklist, or keyword.\n";
+        echo "  exempt-path <op>     Manage path exemptions (add, remove, list).\n";
+        echo "  route-shell          Interactive route browser for path exemptions.\n";
         echo "  geo-block <op> [cc]  Manage geo-blocked countries (add, remove, list).\n";
+        echo "  blocked / clear      List or clear all blocked IPs.\n";
+        echo "  stats / status       Show runtime metrics and storage counts.\n";
+        echo "  logs [path]          Summarize access logs.\n";
+        echo "  geo-summary [path]   GeoIP traffic summary from access logs.\n";
+        echo "  model [path]         Inspect IsolationForest model metadata and validity.\n";
+        echo "  export / import      Export or import policy JSON bundles.\n";
+        echo "  telemetry <op>       Opt-in usage counts: status, on, off, flush (sends counts saved while blocking).\n";
+        echo "  blocklist <op>       Migrate or inspect legacy blocklist records (migrate, list, convert-legacy, clear-legacy).\n";
         echo "  reset                Clear blocklist and/or dynamic keywords.\n";
-        echo "  train                Parse access logs, train the AI model, and block anomalies.\n";
+        echo "  train / detect       Parse access logs, train the AI model, and block anomalies.\n";
         echo "  whois <ip>           Lookup country and WHOIS information for an IP.\n";
-        echo "  block <ip>           Manually add an IP to the WAF blocklist.\n";
-        echo "  unblock <ip>         Manually remove an IP from the WAF blocklist.\n";
+        echo "  block / unblock <ip> Manually block or unblock an IP.\n";
         echo "  help                 Show this help message.\n";
         break;
 }

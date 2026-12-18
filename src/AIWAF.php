@@ -147,13 +147,30 @@ class AIWAF
         $routeExempt = !empty($routeOptions['exempt']);
         $onlyMiddlewares = isset($routeOptions['only']) && is_array($routeOptions['only']) ? $routeOptions['only'] : null;
         $exceptMiddlewares = isset($routeOptions['except']) && is_array($routeOptions['except']) ? $routeOptions['except'] : [];
+        $requiredMiddlewares = isset($routeOptions['require']) && is_array($routeOptions['require']) ? $routeOptions['require'] : [];
 
-        if ($routeExempt || Utils::isExemptPath($path, $runtimeConfig->get('exempt_paths', Config::$exemptPaths))) {
+        $pathExempt = $routeExempt
+            || Utils::isExemptPath($path, $runtimeConfig->get('exempt_paths', Config::$exemptPaths))
+            || Utils::isExemptPath($path, self::storedPathExemptions($runtimeConfig));
+        if ($pathExempt && $requiredMiddlewares === []) {
             self::$requestContext['exempt'] = true;
             return;
         }
+        if ($pathExempt) {
+            // Exempt, but a route attribute asked for some protections by name. Only those run
+            // (through $shouldRun); the unnamed checks below (body size, manifest route risks and
+            // schema, method validation) stay off, as they would on any exempt path.
+            self::$requestContext['exempt'] = true;
+        }
 
-        $shouldRun = static function (string $name) use ($path, $runtimeConfig, $onlyMiddlewares, $exceptMiddlewares): bool {
+        $shouldRun = static function (string $name) use ($path, $runtimeConfig, $onlyMiddlewares, $exceptMiddlewares, $requiredMiddlewares, $pathExempt): bool {
+            // Explicitly required middlewares override route/path exemptions and except lists.
+            if (in_array($name, $requiredMiddlewares, true)) {
+                return true;
+            }
+            if ($pathExempt) {
+                return false;
+            }
             if ($onlyMiddlewares !== null && !in_array($name, $onlyMiddlewares, true)) {
                 return false;
             }
@@ -165,11 +182,11 @@ class AIWAF
 
         $maxBodyBytes = (int) $runtimeConfig->get('security.max_body_bytes', 1048576);
         $contentLength = $_SERVER['CONTENT_LENGTH'] ?? null;
-        if ($maxBodyBytes > 0 && $contentLength !== null && ctype_digit((string) $contentLength)
+        if (!$pathExempt && $maxBodyBytes > 0 && $contentLength !== null && ctype_digit((string) $contentLength)
             && (float) $contentLength > $maxBodyBytes) {
             self::deny($ip, 'Request body too large', 413, false);
         }
-        if ($maxBodyBytes > 0 && ($contentLength === null || !ctype_digit((string) $contentLength))
+        if (!$pathExempt && $maxBodyBytes > 0 && ($contentLength === null || !ctype_digit((string) $contentLength))
             && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
             $bodyStream = fopen('php://input', 'rb');
             $bodyTooLarge = false;
@@ -191,7 +208,7 @@ class AIWAF
 
         $ipExempt = self::isIpExempt($ip, $runtimeConfig);
         $manifestPath = (string) $runtimeConfig->get('manifest_path', \AIWAF\Core\PathManifest::DEFAULT_MANIFEST_PATH);
-        $manifest = \AIWAF\Core\PathManifest::loadManifest($manifestPath);
+        $manifest = $pathExempt ? null : \AIWAF\Core\PathManifest::loadManifest($manifestPath);
         $manifestRoutes = is_array($manifest['routes'] ?? null) ? $manifest['routes'] : [];
 
         $schemaMode = strtolower((string) $runtimeConfig->get('route_schema.mode', 'monitor'));
@@ -240,6 +257,7 @@ class AIWAF
         if (!$ipExempt && $routeRisks !== null && !$routeRisks->isEmpty() && $riskMode !== 'off') {
             $riskEvents = $routeRisks->inspect($path, $queryStr, $bodyForRisks);
             if ($riskEvents !== []) {
+                self::$requestContext['flagged'] = true;
                 foreach ($riskEvents as $ev) {
                     Utils::log('Injection risk ' . $ev['rule'] . ' sink=' . $ev['sink'] . ' route=' . $ev['route']);
                 }
@@ -278,13 +296,14 @@ class AIWAF
         }
 
         if ($sqlDetailed !== null) {
+            self::$requestContext['flagged'] = true;
             Utils::log('SQL inspection ' . $sqlDetailed['rule'] . ': ' . $ip);
             if ($sqlMode === 'block' && !$ipExempt) {
                 self::deny($ip, $sqlDetailed['rule'], (int) $sqlDetailed['status'], false, $runtimeConfig);
             }
         }
 
-        if (!$ipExempt) {
+        if (!$ipExempt && !$pathExempt) {
             $resolvedMethods = $routeMethods ?? ($manifestRoutes !== [] ? \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) : null);
             if (is_array($resolvedMethods) && $resolvedMethods !== []) {
                 $acceptsGet = in_array('GET', $resolvedMethods, true);
@@ -503,7 +522,7 @@ class AIWAF
             if ($timingAction === 'block') {
                 self::deny($ip, 'Form submitted too quickly', 403, true, $runtimeConfig);
             }
-            if (isset($_POST) && HoneypotChecker::hasTriggered($_POST)) {
+            if (isset($_POST) && HoneypotChecker::hasTriggered($_POST, (string) $runtimeConfig->get('honeypot.field_name', HoneypotChecker::FIELD_NAME))) {
                 self::deny($ip, 'Honeypot triggered', 403, true, $runtimeConfig);
             }
         }
@@ -567,6 +586,12 @@ class AIWAF
             }
         }
 
+        // Learn inputs only from clean requests: anything a rule flagged (and monitor let through) could
+        // teach the manifest attacker-chosen field names.
+        if ($statusCode < 400 && empty($ctx['flagged']) && \AIWAF\Core\InputRecorder::destination() !== null) {
+            \AIWAF\Core\InputRecorder::recordFromGlobals($reqPath, $reqMethod);
+        }
+
         if (self::shouldApplyMiddlewareForPath($reqPath, 'logging_middleware', $runtimeConfig)) {
             \AIWAF\Core\AccessLogger::record($runtimeConfig, [
                 'ip' => $reqIp,
@@ -621,6 +646,37 @@ class AIWAF
      * A protection could not run. Balanced and strict fail closed with a 503; the monitor profile,
      * which must never affect traffic, logs it and lets the request through.
      */
+    /** @var array{file:string, mtime:int|false, paths:array<int, string>}|null */
+    private static ?array $storedPathExemptions = null;
+
+    /**
+     * Path exemptions saved by `bin/aiwaf exempt-path`, the route shell or a policy import
+     * (path_exemptions.csv in storage.data_dir). Re-read only when the file changes.
+     *
+     * @return array<int, string>
+     */
+    private static function storedPathExemptions(RuntimeConfig $runtimeConfig): array
+    {
+        $dataDir = (string) $runtimeConfig->get('storage.data_dir', \AIWAF\Core\StorageSchema::DEFAULT_DATA_DIR);
+        $file = rtrim($dataDir, '/\\') . DIRECTORY_SEPARATOR . \AIWAF\Core\StorageSchema::PATH_EXEMPTIONS_CSV;
+        clearstatcache(true, $file);
+        $mtime = @filemtime($file);
+        if ($mtime === false) {
+            return [];
+        }
+        $cached = self::$storedPathExemptions;
+        if ($cached === null || $cached['file'] !== $file || $cached['mtime'] !== $mtime) {
+            try {
+                $paths = array_keys(\AIWAF\Core\StorageCsvImpl::readPathExemptions($dataDir));
+            } catch (\Throwable $e) {
+                Utils::log('Could not read stored path exemptions: ' . $e->getMessage());
+                $paths = [];
+            }
+            self::$storedPathExemptions = ['file' => $file, 'mtime' => $mtime, 'paths' => array_map('strval', $paths)];
+        }
+        return self::$storedPathExemptions['paths'];
+    }
+
     private static function unavailable(string $message): void
     {
         Utils::log($message);
@@ -633,6 +689,7 @@ class AIWAF
 
     private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null): void
     {
+        self::$requestContext['flagged'] = true;
         if (self::$monitorMode) {
             Utils::log("AIWAF monitor: would block $ip with $status ($reason)");
             return;

@@ -1,96 +1,231 @@
 # AIWAF PHP
 
-The [Python parity inventory](PYTHON_PARITY.md) tracks implemented behavior and remaining cross runtime differences.
+Adaptive, trainable web-application firewall toolkit for PHP applications (`aayushgauba/aiwaf`). It combines deterministic request controls (header, method, body-size, SQL, RCE, keyword, honeypot, UUID tamper, GeoIP, and sliding-window rate limiting) with AST-driven route discovery, static injection auditing, strict per-route schema validation, reputation-based IP blocking, WebSocket guards, access logging, and optional Isolation Forest anomaly detection.
 
-Run local HTTP adapter and Redis integration tests with `AIWAF_TEST_HTTP=1 AIWAF_TEST_REDIS_HOST=127.0.0.1 vendor/bin/phpunit` when the Redis server is available.
+AIWAF is a defense-in-depth component. It does not replace secure application code, authentication and authorization, dependency patching, TLS, a reverse proxy, or a managed edge WAF.
 
-Adaptive, trainable web-application firewall middleware for PHP applications.
+## What AIWAF PHP Provides
 
-This README is an end-to-end guide: install, integrate, train, tune, validate, and operate.
-
-## What You Get
-
-- **AST-based Route Discovery**: Parses PHP, Laravel, and Symfony routes without booting the framework.
-- **Framework Plug-and-Play**: Native bindings for Laravel and Symfony.
-- **Header profile validation**
-- **Trusted proxies**: `X-Forwarded-For` and `X-Real-IP` are used only when the connecting peer is trusted. `AIWAF_TRUSTED_PROXIES` accepts comma-separated IPs and CIDR ranges; `default` includes loopback, private, link-local, and IPv6 unique-local ranges. `cloudflare` adds Cloudflare's published proxy ranges; use `default,cloudflare` to keep the built-in ranges too. An empty value trusts no proxy. An untrusted peer supplying a forwarded header produces one diagnostic per PHP process. `AIWAF_PROXY_HEADER` names the header your proxy sets: `x-forwarded-for`, `x-real-ip`, or `auto` (the default: `X-Forwarded-For`, then `X-Real-IP`). Set it when the proxy writes only one of them, because the proxy passes the other through from the client, who can then choose any address. For example, behind an nginx that only sets `X-Real-IP`, use `AIWAF_PROXY_HEADER=x-real-ip`.
-- **Request body size limit**: Rejects declared bodies above 1 MiB with HTTP 413; configure `AIWAF_MAX_BODY_BYTES` to change the limit.
-- Requests without `Content-Length` are checked through the same limit by reading at most the limit plus one byte from `php://input`.
-- **SQL injection inspection**: Checks URL paths, query values, selected headers, parsed form fields, and bounded JSON/XML bodies, including gzip and deflate. `AIWAF_SQL_INJECTION_MODE` accepts `block` (default), `monitor`, or `off`; `AIWAF_PAYLOAD_MAX_BYTES` sets the inspection budget (default 65536).
-- **IP blocking and allowlisting helpers**
-- **Rate limiting** with pluggable backends (In-memory, APCu, Redis, DB)
-- Explicit shared rate limit backend failures return HTTP 503 so enforcement does not silently switch to process local memory. The `monitor` profile logs the failure and lets the request through instead.
-- The `memory` rate limit backend keeps counts per PHP process, so under PHP-FPM, CGI, or mod_php no limit is ever reached; use `db`, `redis`, or `apcu` there. `bin/aiwaf diagnose` warns about it.
-- Payload inspection also checks high-confidence remote code execution patterns, including JNDI lookups, serialized objects, template escapes, command probes, webshells, and prototype-pollution keys. It follows `AIWAF_SQL_INJECTION_MODE` (`block`, `monitor`, or `off`) because both checks share the request payload stage.
-- Rate limits use IP and path keys by default (`AIWAF_RATE_KEY_MODE=ip` selects IP only). Hits above the soft limit return 429; hits above the flood threshold block the IP with 403. `AIWAF_RATE_SOFT_BLOCK_BLOCKLIST=true` also blocklists soft limit hits.
-- `AIWAF_PATH_RULES` accepts JSON path rules with `PREFIX` or `PATH`, `RATE_LIMIT` (`MAX`, `WINDOW`, `FLOOD`), and `DISABLE`. The generated `.aiwaf/paths.json` manifest is loaded automatically; set `AIWAF_PATH_MANIFEST` to another location.
-- Exact and single segment template manifest routes with `inputs` can check `int`, `float`, `bool`, and `uuid` values, including method and location overrides. `AIWAF_ROUTE_SCHEMA_MODE` is `monitor` by default; set it to `enforce` to block mismatches. `AIWAF_STRICT_INPUTS=true` also flags unknown names when `inputs_complete` is true; `AIWAF_STRICT_INPUTS_ALLOW` adds allowed names and `AIWAF_STRICT_INPUTS_EXEMPT` excludes paths from the unknown-name check.
-- Unknown probe paths such as `/.env` and `/shell.php` are blocked, while paths registered as known routes are exempt from that probe rule.
-- **Dynamic keyword detection**
-- **UUID tamper checks**
-- **Method Validation & Honeypots**: Instantly blocks scanner bots firing GET requests at POST-only endpoints.
-- **Form timing**: Records a GET timestamp by client IP, blocks overly fast POST submissions, and returns 409 when the page has expired. `AIWAF_HONEYPOT_MIN_FORM_TIME`, `AIWAF_HONEYPOT_MAX_PAGE_TIME`, and `AIWAF_HONEYPOT_STATE_DIR` configure the check.
-- Authenticated Laravel users and active PHP sessions with `_auth_user_id` skip the form timing and honeypot checks. Register Laravel's AIWAF middleware after authentication middleware when using this exemption.
-- **Profiles**: `AIWAF_PROFILE=balanced` keeps defaults, `strict` halves the rate and flood thresholds unless explicitly configured, and `monitor` logs decisions without denying requests or adding IPs to the blocklist.
-- **Standardized Block Responses**: JSON-formatted 403 and 429 payloads.
-- **Isolation Forest anomaly scoring**
-- **CLI Management Tool** for training, WHOIS lookups, and block management.
+- **IP blocklist, exemption, reputation, expiry, and progressive blocks**: Tracks offending IPs with weighted reason scoring, thresholds (60 / 80), progressive durations (`15m` / `1h` / `24h` / permanent), CIDR/wildcard allowlists, and legacy blocklist migration (`BlocklistMigration`).
+- **Sliding-window rate limiting & flood detection**: Supports `memory`, `db` (PDO/SQLite/MySQL), `redis` (`RedisSlidingDriver`), and `apcu` (`ApcuSlidingDriver`) with per-IP/path (`ip_path`) or per-IP (`ip`) keys and generic HTTP `503` fail-closed responses when shared backends fail (while `monitor` logs and allows traffic through).
+- **Header, method, request-size, and probe-path validation**: Validates header byte/count limits, required headers per HTTP method, User-Agent/Accept sanity, bot patterns, `OBVIOUS_POST_ONLY_SUFFIXES`, bounded `Content-Length` and unbuffered `php://input` size caps (`413`), and unknown probe paths (`/.env`, `/shell.php`).
+- **Tokenizer-based SQL & RCE payload inspection**: Checks URL paths, query strings, headers, cookies, forms, multipart uploads, JSON/XML documents, UTF-16/UTF-32 BOM inputs, gzip/deflate bodies, and nested base64 layers without blocking benign prose or code snippets.
+- **Static & dynamic keyword blocking**: Combines probe-path gating, `very_strong` criteria, legitimate/exempt keywords, and automated keyword learning (`DynamicKeywordManager`).
+- **Honeypot field, view helpers, & form timing**: Detects hidden honeypot field (`aiwaf_honeytrap` by default; set `AIWAF_HONEYPOT_FIELD_NAME` to rename it) submissions and overly fast or expired GET-to-POST timings using file, Redis, or APCu state, skipping authenticated Laravel users, Symfony Security/session users, and active PHP auth sessions. Includes Blade (`@aiwafHoneypot`), Twig (`{{ aiwaf_honeypot() }}`), and `HoneypotChecker::renderField()`.
+- **UUID tamper detection & post-response decay**: Validates UUID formatting pre-request and scores repeated `404` vs `<400` responses post-request (`AIWAF::recordResponse()`).
+- **Pure-PHP GeoIP (`.mmdb`) & country policies**: Reads bundled IPinfo Lite `.mmdb` databases directly via `AIWAF\Core\MmdbReader` (or `MaxMind\Db\Reader` when installed) for IPv4 and IPv6, evaluating country allowlists, blocklists, and dynamic CSV/DB blocks.
+- **Cross-file PHP AST injection audit & route schemas**: Parses PHP, Laravel (`routes/*.php`, `FormRequest::rules()`, live `Router`), and Symfony (`#[Route]`) without running user code; generates `.aiwaf/paths.json` manifests enforcing `RouteRisks`, `RouteSchemaPolicy`, `MethodInference`, `RequestDeclarations`, and strict input rules.
+- **Pluggable storage backends (`AIWAF_STORAGE_BACKEND`)**: `memory`, `file`, `csv` (`PolicyCsvStorage` under `AIWAF_DATA_DIR`), and `db` (PDO SQLite).
+- **WebSocket handshake & message guards**: Enforces Origin wildcard checks, authorization hooks, per-IP connection limits, sliding-window message rates, and SQL/RCE frame inspection across `GenericWebSocketAdapter`, `RatchetComponentWrapper`, and `SwooleWebSocketAdapter`.
+- **Framework adapters & PHP 8 attributes**: Laravel (`AiwafServiceProvider` with Composer auto-discovery, publishable `config/aiwaf.php`, middleware alias `'aiwaf'`, Artisan commands), Symfony (`AiwafBundle`, `AiwafSubscriber`, Console commands), and WordPress (`AiwafWordPressAdapter`), plus `#[AiwafExempt]`, `#[AiwafRateLimit]`, `#[AiwafOnly]`, `#[AiwafExcept]`, and `#[AiwafRequire]`.
+- **Six-feature Isolation Forest training & CLI management**: Parses combined/CSV/gzipped access logs, trains a deterministic pure-PHP Isolation Forest, and ships `bin/aiwaf` and `bin/aiwaf-detect`.
 
 ## Requirements
 
-- PHP >= 8.0
-- Composer
-- Optional: ext-redis when using Redis adapters/drivers
+- PHP `>= 8.0`
+- Composer (`nikic/php-parser` installed automatically)
+- Optional: `ext-redis` (Redis rate-limiting & honeypot cache), `ext-apcu` (APCu driver/cache), `ext-pdo_sqlite` / `ext-pdo_mysql` (DB rate limiting & `db` storage backend), `ext-zlib` (gzip/deflate payload inspection & `.gz` log parsing)
 
-## CLI Management Tool
-
-AIWAF-PHP ships with a standalone executable: `bin/aiwaf`. You can run:
-- `php bin/aiwaf train`: Train anomaly models from logs.
-- `php bin/aiwaf whois <ip>`: View WHOIS / Geo details for an IP.
-- `php bin/aiwaf block <ip>`: Add an IP to the global blacklist.
-- `php bin/aiwaf unblock <ip>`: Remove an IP from the blacklist.
-
-## Package Configuration (Composer)
-
-`composer.json` package-level defaults and scripts:
-
-- Name: `aayushgauba/aiwaf`
-- Type: `library`
-- License: `MIT`
-- Runtime dependency: `php >= 8.0`
-- Suggested extension: `ext-redis` (only required for Redis adapter/driver)
-- PSR-4 autoload: `AIWAF\\` -> `src/`
-- Dev autoload: `AIWAF\\Tests\\` -> `tests/`
-- Composer scripts:
-	- `composer test`
-	- `composer run cover-everything`
-	- `composer run test-adapters-matrix`
-	- `composer run validate-all`
-
-## Install
+## Installation
 
 ```bash
 composer require aayushgauba/aiwaf
 ```
 
-## End-to-End Setup
-
-### 1. Initialize resources
+Initialize runtime storage if upgrading or bootstrapping manually:
 
 ```bash
-php vendor/aayushgauba/aiwaf/setup.php
+php vendor/aayush-gauba/aiwaf/setup.php
 ```
 
-Runtime artifacts are stored in `aiwaf_data/` at your project root when AIWAF is installed with Composer (outside `vendor/`, which `composer install` replaces and deployments often make read-only), or under `resources/` in a checkout of this repository. Set `AIWAF_RESOURCE_DIR` to put them somewhere else, and keep the folder out of version control:
+Runtime artifacts are stored in `aiwaf_data/` at your project root when installed via Composer (outside read-only `vendor/` deployments), or `resources/` inside a source checkout. Move them with `AIWAF_RESOURCE_DIR`. `AIWAF_DATA_DIR` is a separate setting: it holds the CSV policy files (`csv` storage backend, path exemptions), not these runtime artifacts. Keep runtime artifacts out of version control.
 
-- `blocked_ips.json`
-- `dynamic_keywords.json`
-- `request_features.csv`
-- `forest_model.json`
+## Profiles
 
-### 2. Add protection to your bootstrap/front controller
+`AIWAF_PROFILE` sets coherent defaults with a single setting (`RuntimeConfig` or environment). Explicit configuration settings always override the profile default.
 
-Run AIWAF before output is sent.
+| Profile | Behavior |
+| --- | --- |
+| `balanced` (default) | Standard protections enabled; blocking active for high-confidence rules (`sql`, `rce`, `header_validation`, `ip_keyword_block`, `rate_limit`, `honeypot`, `uuid_tamper`, `injection_risk`) and `route_schema.mode` stays in `monitor`. |
+| `strict` | Halves rate-limit and flood thresholds (`max_requests`, `flood_threshold`), turns on header validation and UUID tamper checks, and sets SQL/RCE inspection and injection-risk checks to `block`, each unless set explicitly. `route_schema.mode` stays `monitor`; set `AIWAF_ROUTE_SCHEMA_MODE=enforce` to block schema mismatches. |
+| `monitor` | Dry-run mode. Every detection runs and logs `AIWAF monitor: would block <ip> with <status> (<reason>)` (and `AIWAF monitor: would return 503; letting the request through` if a backend fails) without denying requests or adding IPs to the blocklist. |
+
+Use `monitor` on real staging or production traffic before enabling blocking rules.
+
+## Client IP Addresses and Proxies
+
+Blocks, exemptions, rate limits, and GeoIP lookups depend on the resolved client IP (`AIWAF\Core\TrustedProxy`).
+
+- AIWAF reads `X-Forwarded-For` and `X-Real-IP` **only** when the connecting socket peer (`REMOTE_ADDR`) matches `AIWAF_TRUSTED_PROXIES`.
+- It walks `X-Forwarded-For` from the right and stops at the first untrusted address, preventing clients from spoofing left-hand entries. Vendor headers such as `CF-Connecting-IP` are not read.
+- **Defaults**: `default` trusts loopback (`127.0.0.1/8`, `::1`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local, and IPv6 unique-local ranges (`fc00::/7`). Adding `cloudflare` includes [Cloudflare's published IPv4/IPv6 ranges](https://www.cloudflare.com/ips/) (use `AIWAF_TRUSTED_PROXIES=default,cloudflare` behind Cloudflare + local nginx). Setting an empty string `AIWAF_TRUSTED_PROXIES=` trusts no proxy.
+- When an untrusted peer sends a forwarded header, AIWAF logs one warning per PHP process and ignores the header.
+- Set `AIWAF_PROXY_HEADER` to `x-forwarded-for`, `x-real-ip`, or `auto` (default: checks `X-Forwarded-For`, then `X-Real-IP`). When your proxy only sets `X-Real-IP`, set `AIWAF_PROXY_HEADER=x-real-ip` so a client-supplied `X-Forwarded-For` cannot pass through untouched.
+
+> [!IMPORTANT]
+> Behind public proxies or CDNs, configure `AIWAF_TRUSTED_PROXIES` accurately so every visitor does not collapse into the proxy's IP for rate limits or blocks. Behind Cloudflare, restrict origin access to Cloudflare (e.g., Authenticated Origin Pulls or firewall rules) so clients cannot spoof Cloudflare headers directly to your origin.
+
+## Injection Audit & Static Analysis
+
+`bin/aiwaf audit` parses PHP source files with `nikic/php-parser` without executing application code and reports paths where request input can reach dangerous sinks:
+
+```bash
+php bin/aiwaf audit path/to/app --format=sarif --output=aiwaf.sarif --fail-on-findings
+```
+
+| Sink category | Covered PHP calls & constructs |
+| --- | --- |
+| `sql` | `mysqli_query`, `pg_query`, `->query`, `->exec`, `->select`, `->statement`, `->whereRaw`, `->orderByRaw`, `->selectRaw`, `->havingRaw`, `DB::raw`, `DB::select`, `DB::statement`, `DB::unprepared` |
+| `command` | `exec`, `shell_exec`, `` `...` `` backticks, `system`, `passthru`, `proc_open`, `popen` |
+| `path` | `include`/`require`, `fopen`, `file_get_contents`, `readfile`, `unlink`, `copy`, `rename`, `move_uploaded_file` |
+| `ssrf` | `curl_init`, `curl_setopt`, `file_get_contents($url)`, `Http::get`, `Http::post`, `Http::put`, `Http::delete`, `Http::request` |
+| `xss` | `echo`, `print` |
+| `code` | `eval` |
+| `deserialization` | `unserialize` |
+| `redirect` | `header(...)` |
+| `xxe` | `simplexml_load_string`, `->loadXML` |
+| `ldap`, `xpath`, `redos` | `ldap_search`, `->evaluate`, `preg_match`, `preg_replace` |
+
+### Cross-File Analysis, Laravel `FormRequest`, & Baseline Filtering
+
+- **Cross-file symbols (`ProjectIndex`)**: Resolves `namespace` / `use` imports, `extends` class inheritance chains, typed object variables (`new Helper()`, typed method parameters), inter-procedural parameter-to-sink propagation, and tainted helper return values across files.
+- **Validation & Sanitizers**: Understands scalar casts (`(int)`, `(float)`, `(bool)`, `intval`, `floatval`, `boolval`), operation-specific encoders (`htmlspecialchars`, `htmlentities`, `urlencode`, `escapeshellarg`, `escapeshellcmd`), `$request->validate([...])`, and typed Laravel `FormRequest::rules()` classes (including nested keys such as `'customer.email'`).
+- **Baseline & CI Exit Codes**:
+  - `--format text|json|sarif` (emits SARIF 2.1.0 for GitHub Code Scanning).
+  - `--baseline report.json` ignores previously recorded findings (matched by file, sink, call, function, and source rather than fragile line numbers).
+  - `--manifest .aiwaf/paths.json` refreshes saved route findings cleanly.
+  - Inline suppression comments: `// aiwaf: ignore` or `// aiwaf: ignore[sql, xss]` on the finding line or line above.
+  - Exit status: `0` clean, `1` when `--fail-on-findings` sees findings, `2` on invalid path/options.
+
+## Request Payload Inspection
+
+### SQL Injection Detection
+
+`AIWAF\Core\SqlTokenizer` and `SqlInjectionPolicy` evaluate request values in three SQL contexts (numeric unquoted, inside `'...'`, inside `"..."`) and flag values only when they break out of the literal/expression and continue with valid SQL syntax, always-true predicates, timing probes (`SLEEP`, `BENCHMARK`, `WAITFOR DELAY`), catalog reads (`information_schema`), or MySQL version comments (`/*!...*/`).
+
+Benign text such as `o'reilly`, `"Item" #3`, `union select committee`, and `Drop table tennis; update your set list` passes cleanly.
+
+Checked inputs:
+- Query parameters, parsed form/multipart text fields, bounded JSON values, and XML attributes/text nodes
+- Path segments (`sql_injection` breaks after numeric IDs)
+- Cookie names and values, plus `Referer`, `X-Original-URL`, `X-Rewrite-URL` paths/queries and custom headers (skipping auth/browser framing headers like `Authorization`, `Accept`, `Content-*`, `Sec-*`, `If-*`, `Host`, and CSRF headers)
+- Encoded forms: UTF-16/UTF-32 BOM decoding, `%uXXXX` IIS escapes, null bytes, and gzip/deflate request bodies up to `AIWAF_PAYLOAD_MAX_BYTES` (`65536` bytes; overflowing inspection limits returns HTTP `413`).
+
+### Remote Code Execution (RCE) & Multipart Inspection
+
+`AIWAF\Core\RcePolicy` and `MultipartPolicy` inspect query/form/JSON/XML values, headers (including `User-Agent`, `Accept`, `Content-Disposition`), path segments, and multipart parts for:
+
+| Rule | Description |
+| --- | --- |
+| `rce_jndi_lookup` | Log4Shell `${jndi:...}` and nested lookup obfuscations |
+| `rce_shellshock` | Shellshock `() { :;};` function definitions |
+| `rce_serialized_object` | Serialized PHP, Java, Python pickle, .NET, node-serialize, and unsafe YAML tags |
+| `rce_gadget` | Fastjson/Jackson gadget `@type`/`@class`, XStream proxies, XMLDecoder process calls |
+| `rce_expression` | OGNL, SpEL, EL, Thymeleaf preprocessing, Java reflection / Spring4Shell paths |
+| `rce_template_escape` | Jinja, Twig, Smarty, Velocity, Mako, ERB, and JS template sandbox escapes |
+| `rce_webshell` | JSP/ASP/PHP webshell eval/assert/dynamic-call patterns |
+| `rce_script_upload` | Server-executable upload filenames (`.php`, `.jsp`, `.aspx`, `.htaccess`, etc.) |
+| `rce_command_injection` | Scanner probe commands chained via `;`, `\|`, `&&`, `` `...` ``, `$(...)` |
+| `rce_shell_payload` | Reverse shells, download-and-execute commands, `/etc/passwd` reads, PowerShell cradles |
+| `rce_php` | PHP tags, dynamic execution helpers, dangerous stream wrappers (`php://filter`, `phar://`) |
+| `rce_prototype_pollution` | `__proto__`, `constructor.prototype` keys |
+
+Values are normalized and unwrapped across `\uXXXX`, `\xXX`, `%uXXXX`, HTML entities (`&#36;`, `&dollar;`), fullwidth/invisible Unicode characters, and up to 3 layers of base64 + gzip/deflate decoding. Both SQL and RCE follow `AIWAF_SQL_INJECTION_MODE` (`block`, `monitor`, `off`).
+
+## Route Manifests, Method Inference, Declarations & Schema Enforcement
+
+Running `php bin/aiwaf init` (or Laravel `php artisan aiwaf:init`) discovers routes, merges cross-file AST & `FormRequest` schemas, runs static injection analysis, and writes `.aiwaf/paths.json` atomically.
+
+### Route-Specific Injection Checks (`RouteRisks`)
+
+When `init` links an injection sink finding to a route in `.aiwaf/paths.json`, requests to that route enable targeted rules (`command`, `path`, `ssrf`, `nosql`, `code`, `template`, `deserialization`, `xss`, `redirect`, `ldap`, `xpath`, `xxe`, `redos`, `prototype`) in addition to SQL tokenization. Controlled by `AIWAF_INJECTION_RISK_MODE` (`block`, `log`, `off`).
+
+### Route Schemas, Method Inference, & Declarations
+
+For each route, `.aiwaf/paths.json` records:
+- `inputs`: agreed types across methods (`int`, `float`, `bool`, `uuid`, `text`)
+- `inputs_types_by_method` / `inputs_by_method`: per-HTTP-method types and allowed keys
+- `inputs_types_by_location`: `query` vs `body` type overrides
+- `inputs_nested`: known object keys (e.g., `user[role]` or JSON `{"user": {"role": "..."}}`)
+- `inferred_methods` (`MethodInference`): inferred from attributes, `$request->isMethod()`, payload reads (`$_POST`, `$_FILES`, `FormRequest`), and path tokens (`create`, `upload`, `delete`, `login`, etc.)
+- `request_declarations` (`RequestDeclarations`): declared or AST-inferred body media types (`application/json`, `multipart/form-data`, `application/x-www-form-urlencoded`) and body limits
+- `inputs_complete` & `inputs_incomplete`: reason codes (`raw_body`, `dynamic_key`, `container_whole`, `observed`, `not_audited`, etc.)
+
+At runtime (`RouteSchemaPolicy` / `AIWAF_ROUTE_SCHEMA_MODE=monitor|enforce|off`):
+1. Typed inputs mismatching their expected type trigger `schema_type_mismatch`.
+2. Benign prose triggering `sql_function`, `sql_comment`, or `sql_breakout_numeric` is re-evaluated after clearing typed inputs, non-sink text inputs, and unreferenced keys (when `inputs_complete` is true) to prevent false blocks on documentation or code pasted into text fields (`action: relax`), while quote breakouts and all RCE rules still block.
+
+### Strict Inputs & Live Input Recording
+
+- Enable strict parameter whitelisting with `AIWAF_STRICT_INPUTS=true` (paired with `AIWAF_ROUTE_SCHEMA_MODE=enforce`): requests carrying unknown query/form/JSON/multipart field names (or disallowed nested object keys) on complete routes trigger `schema_unexpected_input`.
+- CSRF fields (`_token`, `csrf_token`, `csrfmiddlewaretoken`, `_csrf`, `authenticity_token`) and tracking params (`utm_*`, `fbclid`, `gclid`, `msclkid`, `_`) are permitted automatically; add custom exceptions with `AIWAF_STRICT_INPUTS_ALLOW=trace_id,ref_*` and skip whole prefixes with `AIWAF_STRICT_INPUTS_EXEMPT=/webhooks/,/legacy/*`.
+- **Opt-in live input recording (`AIWAF_RECORD_INPUTS`)**: Set `AIWAF_RECORD_INPUTS=1` (or a `.jsonl` path) during staging or test runs to record observed query and body field types without persisting secrets or raw values to `.aiwaf/observed_inputs.jsonl`. Subsequent `init` runs load `InputSources` (`AIWAF_RECORDED_INPUTS_PATH`, `AIWAF_OPENAPI_PATH`, `AIWAF_DECLARED_INPUTS_PATH`).
+
+## WebSocket Guard & Server Adapters
+
+`AIWAF\Core\WebSocketGuard` applies handshake and per-frame protection for PHP WebSocket loops:
+
+- **Handshake checks** (disabled until configured):
+  - Origin wildcard policy (`AIWAF_WEBSOCKET_ALLOWED_ORIGINS`, e.g., `https://*.example.com` -> close `1008`, rule `websocket_origin`)
+  - Custom `authorize` callback (`rule: websocket_unauthorized`, close `1008`)
+  - Per-IP open connection cap (`AIWAF_WEBSOCKET_MAX_CONNECTIONS_PER_IP` -> close `1008`, rule `websocket_connection_limit`)
+- **Message checks**:
+  - Frame size limit (`AIWAF_PAYLOAD_MAX_BYTES`, close `1009` on overflow)
+  - Sliding-window message rate limit (`AIWAF_WEBSOCKET_MAX_MESSAGES` within `AIWAF_WEBSOCKET_MESSAGE_WINDOW_SECONDS`, close `1008`, rule `websocket_message_rate`)
+  - Full SQL injection and RCE inspection before application message handlers run (`close 1008`, logs rule + path only without message content)
+  - Inherits `AIWAF_PROFILE` (`monitor` logs refusals without disconnecting) when `AIWAF_WEBSOCKET_MODE` / `AIWAF_SQL_INJECTION_MODE` is unset.
+
+Concrete server bindings under `src/Adapters/WebSocket/`:
+- `RatchetComponentWrapper`: Decorates any Ratchet `MessageComponentInterface`-compatible handler (`onOpen`, `onMessage`, `onClose`, `onError`).
+- `SwooleWebSocketAdapter`: Binds `open`, `message`, and `close` handlers on Swoole `\Swoole\WebSocket\Server` instances (`bindServer()`).
+- `GenericWebSocketAdapter`: Lightweight lifecycle wrapper (`open`, `message`, `close`) for ReactPHP, Workerman, or custom loops.
+
+```php
+use AIWAF\Adapters\WebSocket\RatchetComponentWrapper;
+use AIWAF\Core\WebSocketGuard;
+
+$guard = WebSocketGuard::fromRuntimeConfig(null, function ($conn): bool {
+    return true; // Optional handshake authorization hook
+});
+$wsApp = new RatchetComponentWrapper($yourRatchetComponent, $guard);
+```
+
+## Framework Integrations, Attributes, & View Helpers
+
+### Laravel
+
+`composer.json` registers `AIWAF\Frameworks\Laravel\AiwafServiceProvider` for Laravel package auto-discovery (`config/app.php` registration is optional). It provides:
+- Middleware alias `'aiwaf'` (`AIWAF\Frameworks\Laravel\AiwafMiddleware`), passing authenticated user state, route methods, PHP 8 route attributes, and post-response timing/status directly into `AIWAF::beginRequest()` -> `protect()` -> `recordResponse()`.
+- Publishable config (`php artisan vendor:publish --tag=aiwaf-config` -> `config/aiwaf.php`).
+- Blade directive `@aiwafHoneypot` rendering `AIWAF\HoneypotChecker::renderField()`.
+- Artisan commands: `aiwaf:init`, `aiwaf:audit`, `aiwaf:diagnose`, `aiwaf:train`.
+
+```php
+// config/app.php or app/Http/Kernel.php (if not using auto-discovery)
+\AIWAF\Frameworks\Laravel\AiwafServiceProvider::class
+\AIWAF\Frameworks\Laravel\AiwafMiddleware::class
+```
+
+### Symfony
+
+Enable `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`:
+- `AiwafSubscriber` hooks `KernelEvents::REQUEST` at priority `7` (after routing priority `32` and the Symfony Security firewall priority `8`, so controller attributes and authenticated tokens/sessions are resolved) and `KernelEvents::RESPONSE` at priority `-1024` (recording response status and latency).
+- Registers Console commands `aiwaf:audit` and `aiwaf:diagnose`.
+- Exposes `{{ aiwaf_honeypot() }}` via `AIWAF\Frameworks\Symfony\Twig\AiwafTwigExtension`.
+
+### WordPress
+
+Hook AIWAF into WordPress `init` (respecting `is_user_logged_in()`, `aiwaf_route_options`, and `aiwaf_is_exempt_request` filters) and `shutdown`:
+
+```php
+use AIWAF\Frameworks\WordPress\AiwafWordPressAdapter;
+
+AiwafWordPressAdapter::register();
+```
+
+### Plain PHP & Route Awareness
+
+Call `AIWAF::protect()` early before sending output; AIWAF automatically registers a SAPI shutdown handler (in web SAPIs) to invoke `AIWAF::recordResponse()` with status code and elapsed time, or call `AIWAF::beginRequest()` / `AIWAF::recordResponse($status)` explicitly in long-running workers:
 
 ```php
 <?php
@@ -99,389 +234,218 @@ declare(strict_types=1);
 require_once __DIR__ . '/vendor/autoload.php';
 
 use AIWAF\AIWAF;
-use AIWAF\RateLimiter;
 use AIWAF\Adapters\InMemoryAdapter;
+use AIWAF\RateLimiter;
 
 RateLimiter::initAdapter(new InMemoryAdapter());
+AIWAF::setPathExistsResolver(function (string $path): bool {
+    $candidate = '/' . ltrim((string) strtok($path, '?'), '/');
+    return strpos($candidate, '/app') === 0 || strpos($candidate, '/api') === 0;
+});
+
 AIWAF::protect();
 ```
 
-### 3. (Optional) Configure known route prefixes to reduce false positives
+### Per-Route PHP 8 Attributes (and Docblock Equivalents)
 
-```php
-use AIWAF\Config;
+Attach attributes to Laravel or Symfony controller classes or methods (or use `@aiwaf-*` docblocks):
 
-Config::$knownPaths = ['/app', '/api/v1'];
-```
+| PHP 8 Attribute | Docblock Fallback | Effect |
+| --- | --- | --- |
+| `#[AiwafExempt('reason')]` | `@aiwaf-exempt reason` | Exempts the route from default AIWAF middlewares. |
+| `#[AiwafRateLimit(maxRequests: 5, windowSeconds: 30, floodThreshold: 12)]` | `@aiwaf-rate-limit max=5 window=30 flood=12` | Overrides rate limits for this route (wins over broader `AIWAF_PATH_RULES`). |
+| `#[AiwafOnly(['rate_limit', 'header_validation'])]` | `@aiwaf-only rate_limit,header_validation` | Runs only the specified middlewares on this route. |
+| `#[AiwafExcept(['honeypot'])]` | `@aiwaf-except honeypot` | Skips listed middlewares on this route. |
+| `#[AiwafRequire(['header_validation'])]` | `@aiwaf-require header_validation` | Forces listed middlewares to execute even if the route or middleware is exempted elsewhere. |
 
-### 4. Train from access logs
+## CLI Management Tool (`bin/aiwaf` & `bin/aiwaf-detect`)
 
-Set log location and run the trainer via the CLI:
-
-```powershell
-$env:AIWAF_ACCESS_LOG = "C:\path\to\access.log"
-php bin/aiwaf train
-```
-
-Linux/macOS:
+Global flags: `--data-dir=DIR` (or `AIWAF_DATA_DIR`), supporting both `--flag=val` and `--flag val`.
 
 ```bash
-export AIWAF_ACCESS_LOG=/var/log/nginx/access.log
-php bin/aiwaf train
+php bin/aiwaf init [--source=.] [--framework=auto|laravel|symfony|php] [--output=.aiwaf/paths.json] [--no-audit] [--no-native]
+php bin/aiwaf audit [path] [--format=text|json|sarif] [--baseline=FILE] [--manifest=FILE] [--output=FILE] [--fail-on-findings] [--include-tests]
+php bin/aiwaf route-shell [--source=.] [--manifest=.aiwaf/paths.json]   # Interactive route trie exemption manager
+php bin/aiwaf diagnose
+php bin/aiwaf list [all|blocklist|allowlist|keywords|geo|exempt-paths]
+php bin/aiwaf add <allowlist|blocklist|keyword> <value> [--reason=...] [--duration=SECONDS]
+php bin/aiwaf remove <allowlist|blocklist|keyword> <value>
+php bin/aiwaf exempt-path <add|remove|list> [path] [--reason=...]
+php bin/aiwaf geo-block <add|remove|list> [COUNTRY_CODE]
+php bin/aiwaf blocked | clear | reset [--all|--blocklist|--keywords]
+php bin/aiwaf block <ip> [--reason=...] | unblock <ip>
+php bin/aiwaf stats                                                       # Profile, backend, policy counts, rule telemetry
+php bin/aiwaf telemetry <status|on|off|flush>                             # Telemetry consent; flush sends saved rule counts
+php bin/aiwaf logs [path_or_dir]                                          # Summarize combined/JSON/CSV access logs
+php bin/aiwaf geo-summary [path_or_dir] [--db=FILE]                       # Country breakdown using MMDB GeoIP
+php bin/aiwaf model [model_path]                                          # Validate Isolation Forest model artifact
+php bin/aiwaf export [--output=bundle.json] | import <bundle.json>
+php bin/aiwaf blocklist <migrate|list|convert-legacy|clear-legacy>
+php bin/aiwaf train | detect | whois <ip>
+php bin/aiwaf-detect [--force-ai] [--disable-ai]                          # Standalone trainer entrypoint
 ```
 
-### 5. Verify artifacts and telemetry
+## Runtime Storage & Rate-Limit Backends
 
-- Check that `resources/forest_model.json` exists
-- Check that `resources/dynamic_keywords.json` has learned entries
-- Inspect trainer telemetry in logs or programmatically:
+### Policy Storage Backends (`AIWAF_STORAGE_BACKEND`)
 
-```php
-use AIWAF\AIWAF;
+`AIWAF\Core\StorageBackend` unifies IP blocklist, dynamic keyword, allowlist, and GeoIP country state across:
+- `file` (default in runtime `Config::toRuntimeConfig()`): uses lock-protected JSON (`blocked_ips.json` / `dynamic_keywords.json` or unified `AIWAF_STORAGE_FILE_PATH`).
+- `csv`: canonical CSV files (`blocklist.csv`, `allowlist.csv`, `keywords.csv`, `geo_blocked_countries.csv`, `path_exemptions.csv`) under `AIWAF_DATA_DIR` via `PolicyCsvStorage`.
+- `db`: PDO SQLite (`AIWAF_STORAGE_DB_PATH` defaulting to `<data_dir>/aiwaf_storage.sqlite`, or custom `AIWAF_STORAGE_DB_DSN`).
+- `memory`: in-process array storage (useful for unit tests and long-running Swoole/RoadRunner/Octane workers).
 
-$telemetry = AIWAF::getLastTrainingTelemetry();
-```
+### Rate-Limit Drivers (`AIWAF_RATE_LIMIT_BACKEND` / `RateLimiter::initAdapter`)
 
-## Runtime Backends
-
-### In-memory
-
-```php
-use AIWAF\RateLimiter;
-use AIWAF\Adapters\InMemoryAdapter;
-
-RateLimiter::initAdapter(new InMemoryAdapter());
-```
-
-### APCu
+- **In-memory** (`InMemoryAdapter` / `InMemoryDriver`): fast sliding window per PHP process (use shared backends under PHP-FPM/CGI/mod_php; `diagnose` emits a warning when set to `memory`).
+- **APCu** (`ApcuAdapter` / `ApcuSlidingDriver`): lock-coordinated shared-memory sliding window for single-node multi-worker PHP.
+- **Redis** (`RedisAdapter` / `RedisSlidingDriver`): shared multi-node sliding window via `ext-redis`.
+- **Database** (`DbAdapter` / `SqliteSlidingDriver` / `DbDriver`): SQLite or MySQL PDO shared counter table.
 
 ```php
-use AIWAF\RateLimiter;
-use AIWAF\Adapters\ApcuAdapter;
-
-RateLimiter::initAdapter(new ApcuAdapter());
-```
-
-### Redis
-
-```php
-use AIWAF\RateLimiter;
 use AIWAF\Adapters\RedisAdapter;
+use AIWAF\RateLimiter;
 
 $redis = new Redis();
 $redis->connect('127.0.0.1', 6379);
 RateLimiter::initAdapter(new RedisAdapter($redis));
 ```
 
-### PDO/DB
+## Training Schema & Anomaly Detection
 
-```php
-use AIWAF\RateLimiter;
-use AIWAF\Adapters\DbAdapter;
+Both `AIWAF::detectAndTrain()` and runtime `Logger::logRequest()` / `AIWAF\Core\Anomaly::buildFeatureVector()` use the canonical six-feature vector:
 
-$pdo = new PDO('sqlite:' . __DIR__ . '/resources/aiwaf.sqlite');
-RateLimiter::initAdapter(new DbAdapter($pdo));
-```
+1. `path_len` — normalized request path length
+2. `kw_hits` — static/suspicious keyword matches on non-known, non-exempt paths
+3. `resp_time` — response time in seconds
+4. `status_idx` — mapped HTTP status bucket (`Constants::STATUS_IDX`)
+5. `burst_count` — rolling 10-second per-IP request burst count (from `RequestHistory`)
+6. `total_404` — rolling window 404 count per IP
 
-## Trainer Inputs and Formats
+Before blocking on `IsolationForest` score thresholds (`ai_anomaly_threshold`), AIWAF verifies both `AIWAF_MIN_AI_LOGS` (`10000`) historical feature lines and `Anomaly::analyzeRecentBehavior()` over the IP's rolling window (`RequestHistory`) so isolated normal bursts or legitimate 404s do not falsely block traffic.
 
-The trainer auto-reads these sources from `AIWAF_ACCESS_LOG` and rotated variants:
+Supported training log sources (`AIWAF_ACCESS_LOG`):
+- Combined/common `.log`, rotated `.log.1`, gzipped `.log.gz`
+- CSV logs (`.csv`, `.csv.gz`) containing `timestamp`, `ip`, `method`, `path`, `status_code`, `response_time` (plus AccessLogger's `json` and `csv` outputs)
 
-- Plain access logs (`.log`)
-- Rotated logs (`.log.1`, `.log.2`, ...)
-- Gzip rotated logs (`.gz`)
-- CSV logs (`.csv`, `.csv.gz`) with common fields like:
-  - `timestamp`, `ip`, `method`, `path`, `status_code`, `response_time`
+## Telemetry
 
-Parser coverage includes IPv4 and IPv6 client addresses.
-
-## Framework Adapters & Integrations
-
-AIWAF-PHP provides plug-and-play integrations for major frameworks under `src/Frameworks/`.
-
-### Laravel
-Simply register `\AIWAF\Frameworks\Laravel\AiwafServiceProvider::class` in your `config/app.php` providers array, and append `\AIWAF\Frameworks\Laravel\AiwafMiddleware::class` to your `$middleware` pipeline in `app/Http/Kernel.php`.
-
-### Symfony
-Enable the bundle `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`. The provided `AiwafSubscriber` will automatically hook into `KernelEvents::REQUEST` at priority 4096 (before routing executes).
-
-### Custom Raw PHP (Route Awareness Hook)
-
-Use a custom path-existence resolver for closer app parity.
-
-```php
-use AIWAF\AIWAF;
-
-AIWAF::setPathExistsResolver(function (string $path): bool {
-	$candidate = strtok($path, '?');
-	return strpos('/' . ltrim((string) $candidate, '/'), '/app') === 0;
-});
-```
-
-### Laravel snippet
-
-```php
-use AIWAF\AIWAF;
-use Illuminate\Support\Facades\Route;
-
-AIWAF::setPathExistsResolver(function (string $path): bool {
-	$candidate = '/' . ltrim((string) strtok($path, '?'), '/');
-	foreach (Route::getRoutes() as $route) {
-		$uri = '/' . ltrim($route->uri(), '/');
-		if ($candidate === $uri || strpos($candidate, $uri . '/') === 0) {
-			return true;
-		}
-	}
-	return false;
-});
-```
-
-### Symfony snippet
-
-```php
-use AIWAF\AIWAF;
-use Symfony\Component\Routing\RouterInterface;
-
-/** @var RouterInterface $router */
-AIWAF::setPathExistsResolver(function (string $path) use ($router): bool {
-	$candidate = '/' . ltrim((string) strtok($path, '?'), '/');
-	foreach ($router->getRouteCollection() as $route) {
-		$routePath = (string) $route->getPath();
-		if ($routePath !== '' && ($candidate === $routePath || strpos($candidate, rtrim($routePath, '/') . '/') === 0)) {
-			return true;
-		}
-	}
-	return false;
-});
-```
-
-### WordPress snippet
-
-```php
-use AIWAF\AIWAF;
-
-AIWAF::setPathExistsResolver(function (string $path): bool {
-	$candidate = '/' . ltrim((string) strtok($path, '?'), '/');
-	$known = ['/wp-json', '/wp-content', '/wp-includes'];
-	foreach ($known as $prefix) {
-		if ($candidate === $prefix || strpos($candidate, $prefix . '/') === 0) {
-			return true;
-		}
-	}
-	return false;
-});
-```
+- **Local diagnostics (`AIWAF\Core\Telemetry`)**: Tracks per-request rule counts (`getRuntimeRuleCounts()`), trainer metrics (`getLastTrainingTelemetry()`), configuration warnings (`warnings()`), and system health (`diagnose()`).
+- **Opt-in reporting (`AIWAF\Core\TelemetryHook`)**: Off by default (`false` unless `AIWAF_TELEMETRY_ENABLED=true` or consent is saved with `bin/aiwaf telemetry on`, stored as `telemetry.json` in the runtime folder). Runtime rule counts are saved locally and sent only when you run `bin/aiwaf telemetry flush`; `init` stage counts are sent when `init` finishes. When opted in and configured with `AIWAF_TELEMETRY_ENDPOINT`, transmits privacy-reduced fixed rule counters and `init` stage counts (route count, incomplete route count, reason codes) with no client IPs, paths, headers, or request payloads.
 
 ## Configuration Reference
 
-AIWAF supports four configuration layers, applied in this order:
+Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON file (`RuntimeConfig::loadFromFile`) -> environment variables (`RuntimeConfig::loadFromEnvironment`) -> code/static overrides (`Config::$*`, `RuntimeConfig::update`).
 
-1. Runtime defaults (from `RuntimeConfig`)
-2. Optional JSON config file (`RuntimeConfig::loadFromFile`)
-3. Optional environment mapping (`RuntimeConfig::loadFromEnvironment`)
-4. Runtime overrides passed in code (`RuntimeConfig::update`)
+### Key Environment Variables
 
-### Static Config API (`Config`)
+| Variable | Config Key / Behavior | Default |
+| --- | --- | --- |
+| `AIWAF_PROFILE` | `profile` (`balanced` \| `strict` \| `monitor`) | `balanced` |
+| `AIWAF_STORAGE_BACKEND` | `storage.backend` (`memory` \| `file` \| `csv` \| `db`) | `file` (runtime) |
+| `AIWAF_STORAGE_FILE_PATH` | `storage.file_path` | `aiwaf_data.json` |
+| `AIWAF_STORAGE_DB_PATH` / `AIWAF_STORAGE_DB_DSN` | `storage.db_path` / `storage.db_dsn` | `""` |
+| `AIWAF_DATA_DIR` | `storage.data_dir` | `aiwaf_data` |
+| `AIWAF_TRUSTED_PROXIES` | Trusted proxy CIDRs (`default`, `cloudflare`, custom CSV) | `default` |
+| `AIWAF_PROXY_HEADER` | `auto` \| `x-forwarded-for` \| `x-real-ip` | `auto` |
+| `AIWAF_MAX_BODY_BYTES` | `security.max_body_bytes` (HTTP 413 limit) | `1048576` |
+| `AIWAF_SQL_INJECTION_MODE` | `ip_keyword_block.sql_injection_mode` (`block` \| `monitor` \| `off`) | `block` |
+| `AIWAF_PAYLOAD_MAX_BYTES` | `ip_keyword_block.payload_max_bytes` | `65536` |
+| `AIWAF_INJECTION_RISK_MODE` | `injection_risk.mode` (`block` \| `log` \| `off`) | `block` |
+| `AIWAF_PATH_MANIFEST` | `manifest_path` | `.aiwaf/paths.json` |
+| `AIWAF_ROUTE_SCHEMA_MODE` | `route_schema.mode` (`monitor` \| `enforce` \| `off`) | `monitor` |
+| `AIWAF_STRICT_INPUTS` | `route_schema.strict_inputs` | `false` |
+| `AIWAF_STRICT_INPUTS_ALLOW` / `_EXEMPT` | `route_schema.allow` / `route_schema.exempt` | `[]` |
+| `AIWAF_PATH_RULES` | `path_rules` JSON (`PREFIX`/`PATH`, `RATE_LIMIT`, `DISABLE`) | `[]` |
+| `AIWAF_HEADER_VALIDATION_ENABLED` | `header_validation.enabled` | `true` |
+| `AIWAF_RATE_LIMITING_ENABLED` | `rate_limiting.enabled` | `true` |
+| `AIWAF_RATE_LIMIT_BACKEND` | `rate_limiting.backend` (`memory` \| `db` \| `redis` \| `apcu`) | `memory` |
+| `AIWAF_RATE_MAX_REQUESTS` / `_WINDOW_SECONDS` / `_FLOOD_THRESHOLD` | Rate & flood thresholds | `20` / `10` / `40` |
+| `AIWAF_RATE_KEY_MODE` | `rate_limiting.key_mode` (`ip_path` \| `ip`) | `ip_path` |
+| `AIWAF_RATE_SOFT_BLOCK_BLOCKLIST` | `rate_limiting.soft_block_blocklist` | `false` |
+| `AIWAF_HONEYPOT_ENABLED` | `honeypot.enabled` | `true` |
+| `AIWAF_HONEYPOT_FIELD_NAME` | Honeypot field name rendered and checked | `aiwaf_honeytrap` |
+| `AIWAF_HONEYPOT_MIN_FORM_TIME` / `_MAX_PAGE_TIME` | Form timing bounds (seconds) | `1.0` / `240.0` |
+| `AIWAF_UUID_TAMPER_ENABLED` / `_SCORE_BLOCK_THRESHOLD` | UUID validation & rolling 404 score threshold | `true` / `5` |
+| `AIWAF_GEO_BLOCK_ENABLED` / `_ALLOW_COUNTRIES` / `_BLOCK_COUNTRIES` | GeoIP country enforcement | `false` / `[]` / `[]` |
+| `AIWAF_AI_ANOMALY_ENABLED` / `AIWAF_AI_ANOMALY_THRESHOLD` / `AIWAF_DISABLE_AI` | Isolation Forest gating | `true` / `0.6` / `false` |
+| `AIWAF_LOGGING_MIDDLEWARE_ENABLED` / `_DIR` / `_FORMAT` | Access logger settings (`combined` \| `json` \| `csv`) | `true` / `aiwaf_logs` / `combined` |
+| `AIWAF_WEBSOCKET_ALLOWED_ORIGINS` / `_MAX_CONNECTIONS_PER_IP` / `_MAX_MESSAGES` / `_MESSAGE_WINDOW_SECONDS` | WebSocket handshake & rate policy | `""` / `0` / `0` / `10.0` |
+| `AIWAF_RECORD_INPUTS` | Opt-in live input field JSONL recording | off |
+| `AIWAF_ACCESS_LOG` / `AIWAF_MIN_TRAIN_LOGS` / `AIWAF_MIN_AI_LOGS` / `AIWAF_FORCE_AI_TRAINING` | Offline training configuration | `""` / `50` / `10000` / `false` |
+| `AIWAF_TELEMETRY_ENABLED` / `AIWAF_TELEMETRY_ENDPOINT` | Opt-in remote rule/init telemetry | `false` / `""` |
 
-You can set these before calling `AIWAF::protect()`:
+## Repository Layout
 
-- `Config::$exemptPaths`
-- `Config::$knownPaths`
-- `Config::$rateLimitPerMinute`
-- `Config::$keywordDetectionThreshold`
-- `Config::$uuidTamperThreshold`
-- `Config::$aiAnomalyThreshold`
-- `Config::HEADER_MIN_SCORE`
-- `Config::REQUIRED_HEADERS`
-
-### Environment Variables (RuntimeConfig Mapping)
-
-These map directly into runtime keys:
-
-- `AIWAF_STORAGE_BACKEND` -> `storage.backend`
-- `AIWAF_STORAGE_FILE_PATH` -> `storage.file_path`
-- `AIWAF_HEADER_VALIDATION_ENABLED` -> `header_validation.enabled`
-- `AIWAF_HEADER_BLOCK_SUSPICIOUS` -> `header_validation.block_suspicious`
-- `AIWAF_HEADER_QUALITY_THRESHOLD` -> `header_validation.quality_threshold`
-- `AIWAF_HEADER_EXEMPT_PATHS` -> `header_validation.exempt_paths` (comma list)
-- `AIWAF_RATE_LIMITING_ENABLED` -> `rate_limiting.enabled`
-- `AIWAF_RATE_LIMIT_BACKEND` -> `rate_limiting.backend` (`memory|db|redis|apcu`)
-- `AIWAF_RATE_MAX_REQUESTS` -> `rate_limiting.max_requests`
-- `AIWAF_RATE_WINDOW_SECONDS` -> `rate_limiting.window_seconds`
-- `AIWAF_EXEMPT_IPS` -> `rate_limiting.exempt_ips` (comma list)
-- `AIWAF_RATE_LIMIT_DB_PATH` -> `rate_limiting.db_path`
-- `AIWAF_RATE_LIMIT_REDIS_HOST` -> `rate_limiting.redis.host`
-- `AIWAF_RATE_LIMIT_REDIS_PORT` -> `rate_limiting.redis.port`
-- `AIWAF_RATE_LIMIT_REDIS_PASSWORD` -> `rate_limiting.redis.password`
-- `AIWAF_RATE_LIMIT_REDIS_DATABASE` -> `rate_limiting.redis.database`
-- `AIWAF_RATE_LIMIT_REDIS_TIMEOUT` -> `rate_limiting.redis.timeout`
-- `AIWAF_IP_KEYWORD_BLOCK_ENABLED` -> `ip_keyword_block.enabled`
-- `AIWAF_HONEYPOT_ENABLED` -> `honeypot.enabled`
-- `AIWAF_GEO_BLOCK_ENABLED` -> `geo_block.enabled`
-- `AIWAF_GEO_ALLOW_COUNTRIES` -> `geo_block.allow_countries` (comma list)
-- `AIWAF_GEO_BLOCK_COUNTRIES` -> `geo_block.block_countries` (comma list)
-- `AIWAF_AI_ANOMALY_ENABLED` -> `ai_anomaly.enabled`
-- `AIWAF_UUID_TAMPER_ENABLED` -> `uuid_tamper.enabled`
-- `AIWAF_LOGGING_MIDDLEWARE_ENABLED` -> `logging_middleware.enabled`
-- `AIWAF_BLACKLIST_DEFAULT_DURATION` -> `blacklist.default_block_duration`
-- `AIWAF_BLACKLIST_PERMANENT_THRESHOLD` -> `blacklist.permanent_block_threshold`
-- `AIWAF_BLACKLIST_AUTO_UNBLOCK` -> `blacklist.auto_unblock_enabled`
-- `AIWAF_LOG_LEVEL` -> `logging.level`
-- `AIWAF_LOG_FILE` -> `logging.log_file`
-- `AIWAF_AI_ANOMALY_THRESHOLD` -> `ai_anomaly_threshold`
-
-### Environment Variables (Training/Telemetry Pipeline)
-
-These are used by trainer/runtime logic outside RuntimeConfig mapping:
-
-- `AIWAF_ACCESS_LOG` (required to train)
-- `AIWAF_MIN_TRAIN_LOGS` (default `50`)
-- `AIWAF_MIN_AI_LOGS` (default `10000`)
-- `AIWAF_FORCE_AI_TRAINING` (`true|false`, default `false`)
-- `AIWAF_DISABLE_AI` (`true|false`, bypass anomaly scoring at runtime)
-- `AIWAF_FEATURE_LOG` (override feature CSV path)
-- `AIWAF_KNOWN_PATHS` (comma-separated route prefixes)
-- `AIWAF_PYTHON_FEATURE_BATCH_SIZE` (default `2000`)
-- `AIWAF_PYTHON_PARALLEL_CHUNK_SIZE` (default batch size)
-- `AIWAF_PYTHON_PARALLEL_WORKERS` (default `min(NUMBER_OF_PROCESSORS, 32)`)
-
-### Default RuntimeConfig Keys
-
-Main defaults (from `src/Core/RuntimeConfig.php`):
-
-- `header_validation.enabled=true`
-- `header_validation.block_suspicious=true`
-- `header_validation.quality_threshold=3`
-- `rate_limiting.enabled=true`
-- `rate_limiting.backend=memory`
-- `rate_limiting.max_requests=20`
-- `rate_limiting.window_seconds=10`
-- `ip_keyword_block.enabled=true`
-- `honeypot.enabled=true`
-- `geo_block.enabled=false`
-- `ai_anomaly.enabled=true`
-- `uuid_tamper.enabled=true`
-- `logging_middleware.enabled=true`
-- `blacklist.default_block_duration=3600`
-- `blacklist.permanent_block_threshold=5`
-- `blacklist.auto_unblock_enabled=true`
-- `exemptions.private_ips_exempted=true`
-- `exemptions.localhost_exempted=true`
-
-Example JSON config file:
-
-```json
-{
-	"header_validation": {
-		"enabled": true,
-		"block_suspicious": true,
-		"quality_threshold": 3,
-		"exempt_paths": ["/health", "/healthz"]
-	},
-	"rate_limiting": {
-		"enabled": true,
-		"max_requests": 20,
-		"window_seconds": 10,
-		"exempt_ips": []
-	},
-	"geo_block": {
-		"enabled": false,
-		"allow_countries": [],
-		"block_countries": []
-	},
-	"ai_anomaly": {
-		"enabled": true
-	},
-	"uuid_tamper": {
-		"enabled": true
-	}
-}
+```text
+.
+├── bin/
+│   ├── aiwaf                      CLI management, audit, route-shell, & trainer tool
+│   └── aiwaf-detect               Standalone anomaly detection & training CLI
+├── src/
+│   ├── AIWAF.php                  Core request protection & response lifecycle engine
+│   ├── Attributes/                PHP 8 attributes (#[AiwafExempt], RateLimit, Only, Except, Require)
+│   ├── Adapters/                  Rate-limit & WebSocket adapters (Ratchet, Swoole, Generic, Redis, Db, APCu)
+│   ├── Core/                      Tokenizer SQL/RCE, Anomaly, AST ProjectIndex/InjectionAnalysis, MMDB GeoIP, StorageBackend, PolicyCsvStorage
+│   ├── Frameworks/                Laravel (Provider, Middleware, Blade, Artisan), Symfony (Bundle, Subscriber, Twig, Console), WordPress
+│   └── RateLimit/                 Sliding-window Redis, APCu, SQLite, MySQL, & InMemory drivers
+├── resources/                     Bundled default forest model, feature log, & blocklist templates
+├── tests/                         PHPUnit unit, fixture, HTTP adapter, & runtime integration suites
+├── examples/sandbox/              Docker Compose testbeds (OWASP Juice Shop + Laravel, Symfony, WordPress)
+└── tools/                         cover-everything.php, test-adapters-matrix.php, validate-all.php
 ```
 
-## Operational Notes
+## Deployment Guidance
 
-- Model and keyword writes are lock-protected and atomically replaced.
-- Trainer telemetry includes:
-  - total lines, parse failures, parsed rows, feature rows
-  - keyword candidate/learned counts
-  - anomalous and blocked IP counts
-  - top country summaries for anomalous/blocked IPs
+- Configure `AIWAF_TRUSTED_PROXIES` to match your exact reverse proxy/CDN CIDRs and configure your outermost proxy to overwrite client-supplied `X-Forwarded-For` / `X-Real-IP`.
+- Use `redis`, `db`, `apcu`, or `csv` backends when multiple PHP-FPM workers or containers must share rate-limit, blocklist, or honeypot state.
+- Narrowly exempt health checks, static assets, and webhook endpoints using `#[AiwafExempt]`, `exempt_paths`, or `AIWAF_PATH_RULES` rather than disabling protection globally.
+- Test new strict rules (`AIWAF_PROFILE=strict`, `AIWAF_ROUTE_SCHEMA_MODE=enforce`, `AIWAF_STRICT_INPUTS=true`) in `monitor` mode first and review logs before switching to enforcement.
+- Rotate access logs regularly and keep `resources/`, `aiwaf_data/`, and `aiwaf_logs/` out of version control.
 
-## Testing
+## Security & Limitations
 
-Run tests:
+- Process-local `memory` rate limits and storage do not coordinate across PHP-FPM or multi-container workers.
+- Post-response `404` UUID scoring and response-time tracking act after the downstream handler finishes; already-sent responses cannot be recalled, though repeat requests from the offending IP are blocked on subsequent hits.
+- Static AST analysis follows imports, inheritance, helper summaries, and `FormRequest` schemas, but dynamic reflection, dynamic variable calls (`$fn()`), and third-party vendor internals can require explicit declarations (`AIWAF_DECLARED_INPUTS_PATH`) or live recording (`AIWAF_RECORD_INPUTS`).
+- GeoIP lookups are only as accurate as the underlying `.mmdb` file and should not serve as the sole access-control check.
+
+## Testing & Verification
+
+Run the full local unit + HTTP adapter suite:
 
 ```bash
-./vendor/bin/phpunit --colors=never --do-not-cache-result
+AIWAF_TEST_HTTP=1 ./vendor/bin/phpunit --colors=never --do-not-cache-result
 ```
 
-Or with Composer:
+Or via Composer scripts:
 
 ```bash
-composer test
+composer test                                    # PHPUnit suite
+composer run test-adapters-matrix                # Docker Redis + MariaDB + APCu live matrix
+composer run cover-everything                    # PHPUnit + Juice Shop / Laravel / Symfony / WordPress Docker sandbox
+composer run validate-all                        # Full cover-everything + repeated adapter matrix pipeline
 ```
 
-Run full adapter matrix tests (Redis + APCu + MySQL-backed DB integration in Docker):
-
-```bash
-composer run test-adapters-matrix
-```
-
-Adapter matrix options:
-
-- Retry flaky infra starts: `composer run test-adapters-matrix -- --retries=3`
-- Skip image rebuild: `composer run test-adapters-matrix -- --no-build`
-- Keep stack up for debugging: `composer run test-adapters-matrix -- --keep-up`
-
-Keep adapter test containers running after the test command:
-
-```bash
-composer run test-adapters-matrix -- --keep-up
-```
-
-Run complete validation pipeline (unit + sandbox + adapter matrix):
-
-```bash
-composer run validate-all
-```
-
-Pipeline options:
-
-- Repeat adapter matrix for stability checks: `composer run validate-all -- --repeat-adapter-matrix=5`
-- Skip sandbox suite: `composer run validate-all -- --skip-cover-everything`
-- Skip adapter matrix: `composer run validate-all -- --skip-adapter-matrix`
-
-Run comprehensive verification (unit tests + sandbox end-to-end checks):
-
-```bash
-composer run cover-everything
-```
-
-Optional flags:
-
-- Keep sandbox containers up after run: `composer run cover-everything -- --keep-up`
-- Reuse already-running sandbox (skip compose up/down): `composer run cover-everything -- --skip-docker`
-- Disable sandbox reset before run: `composer run cover-everything -- --no-reset-state`
-- Increase compose startup retries: `composer run cover-everything -- --compose-retries=3`
-- Force image rebuild during sandbox startup: `composer run cover-everything -- --build-sandbox`
-- Tune thresholds:
-	- `--max-normal-block-pct=5`
-	- `--min-protected-attack-block-pct=80`
-	- `--max-direct-attack-block-pct=15`
-	- `--max-protected-parity-gap-pct=1`
+Common script flags:
+- `composer run test-adapters-matrix -- --retries=3 --no-build --keep-up`
+- `composer run cover-everything -- --build-sandbox --reset-state --keep-up --skip-docker`
+- `composer run validate-all -- --repeat-adapter-matrix=5 --skip-cover-everything --skip-adapter-matrix`
 
 ## Troubleshooting
 
-- No model generated:
-  - ensure `AIWAF_ACCESS_LOG` points to a readable log file
-  - lower `AIWAF_MIN_TRAIN_LOGS` for small datasets
-- Too many blocks:
-  - raise `AIWAF_AI_ANOMALY_THRESHOLD`
-  - add route prefixes via `AIWAF_KNOWN_PATHS` or resolver hook
-- Not enough detections:
-  - lower `AIWAF_AI_ANOMALY_THRESHOLD`
-  - retrain with more representative logs
+- **No model generated**: Ensure `AIWAF_ACCESS_LOG` points to a readable log file and lower `AIWAF_MIN_TRAIN_LOGS` for small datasets (or pass `--force-ai` when below `AIWAF_MIN_AI_LOGS=10000`).
+- **False-positive blocks on prose or routes**: Test with `AIWAF_PROFILE=monitor`, run `php bin/aiwaf init` so known routes and typed inputs are recorded in `.aiwaf/paths.json`, and configure `AIWAF_KNOWN_PATHS` or `AIWAF::setPathExistsResolver()`.
+- **HTTP 503 responses**: Shared rate-limit backends fail closed with `503` in `balanced`/`strict` mode (`php bin/aiwaf diagnose` highlights backend issues; `monitor` mode logs and allows traffic through).
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor setup and expectations, [`CHANGELOG.md`](CHANGELOG.md) for release history, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) for community standards.
 
 ## License
 
-MIT
+Original AIWAF project code in this checkout uses the unmodified [Elastic License 2.0](LICENSE), with separately licensed material identified in [NOTICE](NOTICE). AIWAF is the business offering these terms. ELv2 permits commercial use, modification, redistribution, and consulting, subject to its conditions. It restricts providing substantial AIWAF functionality as a hosted or managed service, bypassing license-key functionality, and removing required notices. ELv2-covered code is source available.
+
+Previously distributed MIT copies retain their MIT permissions; version numbers do not retroactively change their license. Do not republish an existing version under new licensing terms. Retained MIT contributions keep their rights and notices in [licenses/MIT.txt](licenses/MIT.txt). The bundled IPinfo Lite database (`src/geolock/ipinfo_lite.mmdb`) is provided by [IPinfo](https://ipinfo.io/) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); ELv2 restrictions do not apply to that data. Composer metadata (`composer.json`) declares `Elastic-2.0`; [NOTICE](NOTICE) lists the separately licensed components. Dependencies retain their respective terms.
+
+Redistributions must include the applicable `LICENSE`, `NOTICE`, and `licenses/` files. See [NOTICE](NOTICE) for historical rights, contributor notices, and attribution.

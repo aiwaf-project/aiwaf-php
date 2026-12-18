@@ -2,6 +2,11 @@
 
 ## 1.2.0 — first tagged release
 
+**License change:** this release is licensed under the Elastic License 2.0 (see `LICENSE` and
+`NOTICE`), no longer MIT. Copies already distributed under MIT keep their MIT terms. The Elastic
+License does not allow providing AIWAF's functionality to third parties as a hosted or managed
+service. Check that your use fits before you upgrade.
+
 Requires PHP 8.0 or later (was documented as 7.4). Runtime dependency: `nikic/php-parser`.
 
 ### Protection

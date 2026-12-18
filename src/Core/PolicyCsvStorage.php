@@ -205,6 +205,28 @@ final class PolicyCsvStorage
         return StorageOps::readCsvDict($this->dataDir, self::PATH_EXEMPTIONS_CSV, 'path', 'reason', self::CSV_HEADERS);
     }
 
+    public function updatePathExemption(string $path, string $reason = '', bool $remove = false): bool
+    {
+        $norm = trim($path);
+        if ($norm === '') {
+            return false;
+        }
+        $items = $this->readPathExemptions();
+        $existed = array_key_exists($norm, $items);
+        if ($remove) {
+            unset($items[$norm]);
+        } else {
+            $items[$norm] = $reason !== '' ? $reason : 'Manual exemption';
+        }
+        $rows = [];
+        $nowIso = StorageOps::nowIso();
+        foreach ($items as $p => $r) {
+            $rows[] = [$p, $r, $nowIso];
+        }
+        StorageOps::rewriteCsvRows($this->dataDir, self::PATH_EXEMPTIONS_CSV, $rows, self::CSV_HEADERS);
+        return $remove ? $existed : true;
+    }
+
     /**
      * @return array<string, array<string, mixed>>
      */
