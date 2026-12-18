@@ -307,18 +307,10 @@ class TestLaravelRouteInventory extends TestCase
     {
         $this->write('routes/web.php', "Route::get('/fine', fn () => 1);\n");
         $this->write('routes/api.php', "Route::get('/orders', [OrderController::class, 'index']);\nthis is not php (\n");
-        $warnings = [];
-        set_error_handler(static function (int $no, string $msg) use (&$warnings): bool {
-            $warnings[] = $msg;
-            return true;
-        }, E_USER_WARNING);
-        try {
-            $routes = $this->discovered();
-        } finally {
-            restore_error_handler();
-        }
+        $routes = $this->discovered();
 
         $this->assertSame(['/api/orders' => ['GET'], '/fine' => ['GET']], $routes);
+        $warnings = InputSchema::discoveryWarnings();
         $this->assertCount(1, $warnings);
         $this->assertStringContainsString('api.php', $warnings[0]);
     }

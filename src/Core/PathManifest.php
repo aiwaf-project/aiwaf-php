@@ -7,6 +7,79 @@ class PathManifest
     const SCHEMA_VERSION = "1.0";
     const DEFAULT_MANIFEST_PATH = ".aiwaf/paths.json";
 
+    /**
+     * Input-schema fields that describe one handler. When a path has more than one handler (GET
+     * and POST served by different actions, or the same path on two hosts), these are written
+     * on each entry of the route's `handlers` list instead of on the route, so one handler's
+     * schema is never applied to another's requests.
+     */
+    const HANDLER_SCHEMA_FIELDS = [
+        'inputs', 'inputs_complete', 'inputs_incomplete', 'inputs_by_method', 'inputs_types_by_method',
+        'inputs_types_by_location', 'inputs_nested', 'inferred_methods', 'request_declarations',
+    ];
+
+    /** The host of a handler whose route domain is computed at runtime and couldn't be read. */
+    const UNRESOLVED_HOST = '?';
+
+    /** The methods of a route declared without any, such as Symfony's #[Route] with no methods. */
+    const ALL_METHODS = ['DELETE', 'GET', 'PATCH', 'POST', 'PUT'];
+
+    /**
+     * Add a handler (host, methods, controller action) to a route's handler list, as a router
+     * registers it: a later handler for the same host and method replaces the earlier one.
+     *
+     * @param array<int, array<string, mixed>> $handlers
+     * @param array<int, string> $methods
+     * @return array<int, array<string, mixed>>
+     */
+    public static function addHandler(array $handlers, string $host, array $methods, string $view): array
+    {
+        $host = strtolower(trim($host));
+        if ($methods === []) {
+            $methods = self::ALL_METHODS;
+        }
+        $methods = array_values(array_diff(array_unique(array_map('strtoupper', $methods)), ['HEAD', 'OPTIONS']));
+        sort($methods);
+        if ($methods === []) {
+            return $handlers;
+        }
+        $out = [];
+        $merged = false;
+        foreach ($handlers as $handler) {
+            if (!is_array($handler)) {
+                continue;
+            }
+            $sameHost = strtolower((string) ($handler['host'] ?? '')) === $host;
+            if ($sameHost && (string) ($handler['view'] ?? '') === $view) {
+                $handler['methods'] = array_values(array_unique(array_merge((array) ($handler['methods'] ?? []), $methods)));
+                sort($handler['methods']);
+                $merged = true;
+            } elseif ($sameHost) {
+                $handler['methods'] = array_values(array_diff((array) ($handler['methods'] ?? []), $methods));
+                if ($handler['methods'] === []) {
+                    continue;
+                }
+            }
+            $out[] = $handler;
+        }
+        if (!$merged) {
+            $out[] = ['host' => $host, 'methods' => $methods, 'view' => $view];
+        }
+        return $out;
+    }
+
+    /** Whether a route's input schemas are kept per handler rather than on the route itself. */
+    public static function hasSeparateHandlers(array $entry): bool
+    {
+        return isset($entry['handlers']) && is_array($entry['handlers']) && count($entry['handlers']) > 1;
+    }
+
+    /** Whether an audit entry for function $fn in $file belongs to a route or handler with this view. */
+    public static function viewMatches(string $view, string $fn, string $file): bool
+    {
+        return $view !== '' && ($view === $fn || $view === basename($file) || strpos($fn, $view) !== false);
+    }
+
     public static function loadManifest(string $manifestPath = self::DEFAULT_MANIFEST_PATH): ?array
     {
         $manifestPath = self::resolvePath($manifestPath);
@@ -233,7 +306,7 @@ class PathManifest
     public static function computePolicyHash(array $manifest): string
     {
         $policyFields = [
-            'methods', 'implicit_methods', 'protections', 'injection_risks', 'inputs',
+            'methods', 'implicit_methods', 'protections', 'injection_risks', 'inputs', 'handlers',
             'inputs_complete', 'inputs_by_method', 'inputs_types_by_method',
             'inputs_types_by_location', 'inputs_nested', 'inputs_lists_by_method',
         ];
@@ -327,6 +400,16 @@ class PathManifest
                     $data['inputs_types_by_method'],
                     $data['inputs_types_by_location']
                 );
+                if (self::hasSeparateHandlers($data)) {
+                    foreach ($data['handlers'] as &$handler) {
+                        foreach (self::HANDLER_SCHEMA_FIELDS as $field) {
+                            if ($field !== 'inferred_methods' && $field !== 'request_declarations') {
+                                unset($handler[$field]);
+                            }
+                        }
+                    }
+                    unset($handler);
+                }
             }
         }
         unset($data);
@@ -366,6 +449,16 @@ class PathManifest
                 continue;
             }
             foreach (self::routesForEntry($entry, $routes) as $routePath) {
+                if (self::hasSeparateHandlers($routes[$routePath])) {
+                    // Only the handlers this function serves get its schema.
+                    foreach ($routes[$routePath]['handlers'] as &$handler) {
+                        if (self::viewMatches((string) ($handler['view'] ?? ''), (string) ($entry['function'] ?? ''), (string) ($entry['file'] ?? ''))) {
+                            self::applyInputEntry($handler, $entry);
+                        }
+                    }
+                    unset($handler);
+                    continue;
+                }
                 $existing = $routes[$routePath]['inputs'] ?? [];
                 foreach ((array) ($entry['inputs'] ?? []) as $k => $v) {
                     $existing[(string) $k] = (!isset($existing[$k]) || $existing[$k] === $v) ? $v : 'text';
@@ -387,6 +480,13 @@ class PathManifest
             }
             foreach ($sourceRoutes as $srcPath => $srcData) {
                 if (!is_array($srcData) || !isset($routes[$srcPath]) || !is_array($routes[$srcPath])) {
+                    continue;
+                }
+                if (self::hasSeparateHandlers($routes[$srcPath])) {
+                    foreach ($routes[$srcPath]['handlers'] as &$handler) {
+                        self::applySourceToHandler($handler, $srcData);
+                    }
+                    unset($handler);
                     continue;
                 }
                 foreach (['inputs', 'inputs_by_method', 'inputs_types_by_location', 'inputs_nested'] as $field) {
@@ -417,12 +517,72 @@ class PathManifest
             if (!is_array($data)) {
                 continue;
             }
-            $view = (string) ($data['view'] ?? '');
-            if ($view !== '' && ($view === $fn || $view === basename($file) || strpos($fn, $view) !== false)) {
-                $matches[] = (string) $path;
+            $views = [(string) ($data['view'] ?? '')];
+            foreach ((array) ($data['handlers'] ?? []) as $handler) {
+                if (is_array($handler)) {
+                    $views[] = (string) ($handler['view'] ?? '');
+                }
+            }
+            foreach (array_unique($views) as $view) {
+                if (self::viewMatches($view, $fn, $file)) {
+                    $matches[] = (string) $path;
+                    break;
+                }
             }
         }
         return $matches;
+    }
+
+    /** One audit input entry's schema, merged into a route or handler. */
+    private static function applyInputEntry(array &$target, array $entry): void
+    {
+        $existing = (array) ($target['inputs'] ?? []);
+        foreach ((array) ($entry['inputs'] ?? []) as $k => $v) {
+            $existing[(string) $k] = (!isset($existing[$k]) || $existing[$k] === $v) ? $v : 'text';
+        }
+        $target['inputs'] = $existing;
+        $target['inputs_complete'] = (bool) ($entry['inputs_complete'] ?? false);
+        if (!empty($entry['inputs_types_by_location'])) {
+            $target['inputs_types_by_location'] = $entry['inputs_types_by_location'];
+        }
+        if (!empty($entry['inputs_nested'])) {
+            $target['inputs_nested'] = $entry['inputs_nested'];
+        }
+    }
+
+    /**
+     * Recorded or external inputs for a path, applied to one of its handlers: inputs seen with a
+     * method go only to the handler serving that method.
+     */
+    private static function applySourceToHandler(array &$handler, array $srcData): void
+    {
+        $methods = array_map('strtoupper', (array) ($handler['methods'] ?? []));
+        $byMethod = is_array($srcData['inputs_by_method'] ?? null) ? $srcData['inputs_by_method'] : null;
+        $inputs = is_array($srcData['inputs'] ?? null) ? $srcData['inputs'] : [];
+        if ($byMethod !== null) {
+            $names = [];
+            $own = [];
+            foreach ($byMethod as $method => $list) {
+                $method = strtoupper((string) $method);
+                if (in_array($method, $methods, true) || ($method === 'HEAD' && in_array('GET', $methods, true))) {
+                    $own[$method] = (array) $list;
+                    $names = array_merge($names, array_map('strval', (array) $list));
+                }
+            }
+            if ($own === []) {
+                return;
+            }
+            $inputs = array_intersect_key($inputs, array_flip($names));
+            $handler['inputs_by_method'] = array_merge((array) ($handler['inputs_by_method'] ?? []), $own);
+        }
+        foreach (['inputs' => $inputs, 'inputs_types_by_location' => $srcData['inputs_types_by_location'] ?? null, 'inputs_nested' => $srcData['inputs_nested'] ?? null] as $field => $value) {
+            if (!empty($value) && is_array($value)) {
+                $handler[$field] = array_merge((array) ($handler[$field] ?? []), $value);
+            }
+        }
+        if (isset($srcData['inputs_complete'])) {
+            $handler['inputs_complete'] = (bool) $srcData['inputs_complete'];
+        }
     }
 
     private static function inputFromSource(string $source): string

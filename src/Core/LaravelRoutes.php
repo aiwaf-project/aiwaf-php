@@ -34,6 +34,9 @@ final class LaravelRoutes
     private bool $withRouting = false;
     /** @var array<string, true> route files that couldn't be parsed */
     private array $failed = [];
+    /** @var array<int, string> things in the app that decide its routes but can't be read statically */
+    private array $unresolved = [];
+    private const NO_CONTEXT = ['prefix' => '', 'controller' => '', 'host' => ''];
 
     private function __construct(string $root)
     {
@@ -45,13 +48,19 @@ final class LaravelRoutes
     }
 
     /**
+     * Each route lists its handlers: one per host and controller action that serves the path, so
+     * GET and POST handlers, or the same path on two subdomains, keep their own input schemas.
+     *
      * @param array<int, string>|null $failed set to the route files that couldn't be parsed, so the
      *                                    caller can read them another way
-     * @return array<int, array{path: string, methods: array<int, string>, view: string}>
+     * @param array<int, string>|null $unresolved set to descriptions of routing this reader can't
+     *                                    follow (for example withRouting(using: ...)), for a warning
+     * @return array<int, array{path: string, methods: array<int, string>, view: string, handlers: array<int, array{host: string, methods: array<int, string>, view: string}>}>
      */
-    public static function discover(string $root, ?array &$failed = null): array
+    public static function discover(string $root, ?array &$failed = null, ?array &$unresolved = null): array
     {
         $failed = [];
+        $unresolved = [];
         $routesDir = $root . '/routes';
         if (!is_dir($routesDir) || !class_exists(ParserFactory::class)) {
             return [];
@@ -59,6 +68,7 @@ final class LaravelRoutes
         $self = new self($root);
         $routes = $self->run($routesDir);
         $failed = array_keys($self->failed);
+        $unresolved = $self->unresolved;
         return $routes;
     }
 
@@ -81,7 +91,7 @@ final class LaravelRoutes
         // withRouting() (Laravel 11+), api.php is loaded only when it's named there.
         $api = self::key($routesDir . '/api.php');
         if (!$this->withRouting && $mounted === [] && isset($files[$api])) {
-            $mounted[$api] = '/api';
+            $mounted[$api] = ['prefix' => '/api'] + self::NO_CONTEXT;
         }
         if ($this->withRouting) {
             // Files withRouting() doesn't name aren't loaded, unless a mounted file includes them.
@@ -101,21 +111,21 @@ final class LaravelRoutes
             }
         }
 
-        foreach ($mounted as $key => $prefix) {
+        foreach ($mounted as $key => $context) {
             if (is_file($key)) {
-                $this->readFile($key, ['prefix' => $prefix, 'controller' => '']);
+                $this->readFile($key, $context);
             }
         }
         foreach ($files as $key => $file) {
             // Skip files already read under some prefix (for example from a `then:` callback).
             if (!isset($loaded[$key]) && !array_key_exists($key, $mounted) && !isset($this->read[$key])) {
-                $this->readFile($file, ['prefix' => '', 'controller' => '']);
+                $this->readFile($file, self::NO_CONTEXT);
             }
         }
         return array_values($this->routes);
     }
 
-    /** @return array<string, string> route file => prefix */
+    /** @return array<string, array{prefix: string, controller: string, host: string}> route file => context */
     private function mountsFromBootstrap(): array
     {
         $file = $this->root . '/bootstrap/app.php';
@@ -132,13 +142,18 @@ final class LaravelRoutes
                     $args[$arg->name->toString()] = $arg->value;
                 }
             }
+            if (isset($args['using'])) {
+                // using: registers routes in code AIWAF would have to run; Laravel ignores web:/api: then.
+                $this->unresolved[] = 'bootstrap/app.php registers routes with withRouting(using: ...), which init cannot follow without booting the app';
+                continue;
+            }
             $apiPrefix = isset($args['apiPrefix']) ? $this->string($args['apiPrefix'], $file) : 'api';
             foreach (['web' => '', 'api' => '/' . trim((string) $apiPrefix, '/')] as $name => $prefix) {
                 if (!isset($args[$name])) {
                     continue;
                 }
                 foreach ($this->pathList($args[$name], $file) as $path) {
-                    $mounts[self::key($path)] = $prefix === '/' ? '' : $prefix;
+                    $mounts[self::key($path)] = ['prefix' => $prefix === '/' ? '' : $prefix] + self::NO_CONTEXT;
                 }
             }
             if (isset($args['health'])) {
@@ -148,13 +163,13 @@ final class LaravelRoutes
                 }
             }
             if (isset($args['then']) && ($args['then'] instanceof Node\Expr\Closure || $args['then'] instanceof Node\Expr\ArrowFunction)) {
-                $this->readStmts(self::bodyOf($args['then']), $file, ['prefix' => '', 'controller' => '']);
+                $this->readStmts(self::bodyOf($args['then']), $file, self::NO_CONTEXT);
             }
         }
         return $mounts;
     }
 
-    /** @return array<string, string> route file => prefix, from app/Providers/*.php */
+    /** @return array<string, array{prefix: string, controller: string, host: string}> route file => context, from app/Providers/*.php */
     private function mountsFromProviders(): array
     {
         $mounts = [];
@@ -168,10 +183,10 @@ final class LaravelRoutes
                 if ($chain === null) {
                     continue;
                 }
-                $context = $this->applyChain($chain, ['prefix' => '', 'controller' => ''], $file);
+                $context = $this->applyChain($chain, self::NO_CONTEXT, $file);
                 $target = $call->args[0]->value ?? null;
                 foreach ($target instanceof Node\Expr ? $this->pathList($target, $file) : [] as $path) {
-                    $mounts[self::key($path)] = $context['prefix'];
+                    $mounts[self::key($path)] = $context;
                 }
             }
         }
@@ -207,7 +222,7 @@ final class LaravelRoutes
 
     private function readFile(string $file, array $context): void
     {
-        $seenKey = self::key($file) . "\0" . $context['prefix'];
+        $seenKey = self::key($file) . "\0" . $context['prefix'] . "\0" . $context['host'];
         if (isset($this->seen[$seenKey])) {
             return;
         }
@@ -273,6 +288,12 @@ final class LaravelRoutes
         }
         $local = $this->applyChain(array_slice($chain, 0, $routeIndex), $context, $file);
         [$name, $args] = $chain[$routeIndex];
+        // ->domain() may also follow the route: Route::get(...)->domain('shop.example.com').
+        foreach (array_slice($chain, $routeIndex + 1) as [$after, $afterArgs]) {
+            if ($after === 'domain') {
+                $local['host'] = $this->domain($afterArgs[0]->value ?? null, $file);
+            }
+        }
 
         if ($name === 'group') {
             foreach ($args as $arg) {
@@ -325,7 +346,7 @@ final class LaravelRoutes
         if ($uri === null || $methods === []) {
             return;
         }
-        $this->add($local['prefix'] . '/' . ltrim($uri, '/'), $methods, $this->view($action, $local['controller']));
+        $this->add($local['prefix'] . '/' . ltrim($uri, '/'), $methods, $this->view($action, $local['controller']), $local['host']);
     }
 
     /** Resource routes as Laravel registers them, with the {id} parameter named after the resource. */
@@ -361,7 +382,7 @@ final class LaravelRoutes
             if (($only !== null && !in_array($action, $only, true)) || ($except !== null && in_array($action, $except, true))) {
                 continue;
             }
-            $this->add($path, $methods, $controller !== '' ? $controller . '::' . $action : '');
+            $this->add($path, $methods, $controller !== '' ? $controller . '::' . $action : '', $context['host']);
         }
     }
 
@@ -401,6 +422,8 @@ final class LaravelRoutes
                 }
             } elseif ($name === 'controller') {
                 $context['controller'] = $this->className($args[0]->value ?? null);
+            } elseif ($name === 'domain') {
+                $context['host'] = $this->domain($args[0]->value ?? null, $file);
             }
         }
         return $context;
@@ -417,6 +440,8 @@ final class LaravelRoutes
                 $context = $this->applyChain([['prefix', [new Node\Arg($item->value)]]], $context, $file);
             } elseif ($key === 'controller') {
                 $context['controller'] = $this->className($item->value);
+            } elseif ($key === 'domain') {
+                $context['host'] = $this->domain($item->value, $file);
             }
         }
         return $context;
@@ -461,18 +486,19 @@ final class LaravelRoutes
         });
     }
 
-    private function add(string $path, array $methods, string $view): void
+    private function add(string $path, array $methods, string $view, string $host = ''): void
     {
         // Laravel serves "/api/" and "/api" alike; keep the form without the trailing slash.
         $norm = rtrim(Exemptions::normalizePath($path, null), '/');
         $norm = $norm === '' ? '/' : $norm;
         if (!isset($this->routes[$norm])) {
-            $this->routes[$norm] = ['path' => $norm, 'methods' => [], 'view' => $view];
+            $this->routes[$norm] = ['path' => $norm, 'methods' => [], 'view' => $view, 'handlers' => []];
         }
         $this->routes[$norm]['methods'] = array_values(array_unique(array_merge($this->routes[$norm]['methods'], $methods)));
         if ($this->routes[$norm]['view'] === '' && $view !== '') {
             $this->routes[$norm]['view'] = $view;
         }
+        $this->routes[$norm]['handlers'] = PathManifest::addHandler($this->routes[$norm]['handlers'], $host, $methods, $view);
     }
 
     /** "Controller::method" in the short form InputSchema matches against, or '' for closures. */
@@ -580,6 +606,21 @@ final class LaravelRoutes
             $this->failed[self::key($file)] = true;
             return null;
         }
+    }
+
+    /**
+     * A route domain, lowercased, or PathManifest::UNRESOLVED_HOST when it is computed (config(),
+     * env(), variables) and only the running app knows it. Recording it as "any host" instead
+     * would apply this handler's schema to the wrong requests.
+     */
+    private function domain($expr, string $file): string
+    {
+        $domain = $this->string($expr, $file);
+        if ($domain !== null) {
+            return strtolower(trim($domain));
+        }
+        $this->unresolved['domain'] = 'some route domains are computed (for example with config() or env()), so init cannot tell which host those routes serve';
+        return PathManifest::UNRESOLVED_HOST;
     }
 
     /** @return array<int, Node> */

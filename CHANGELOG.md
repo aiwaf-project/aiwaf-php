@@ -24,6 +24,16 @@ Runtime dependency: `nikic/php-parser`.
   instead: only the files `bootstrap/app.php` or a `RouteServiceProvider` loads, with their API
   prefix, `Route::prefix()` and `Route::group()` prefixes, and resource routes, nested ones
   included. A file it can't parse falls back to a plain scan, with a warning.
+  `withRouting(using: ...)` can't be read without running the app, so the CLI warns and points
+  to `php artisan aiwaf:init`.
+- **One schema per handler:** when actions share a path (`GET /orders` and `POST /orders`, or
+  the same path on two domains), the manifest keeps each action's input schema under the
+  route's `handlers`, with its host and methods. Each request is checked against the action
+  that serves it: in Laravel the one the router matched, elsewhere the one its method and host
+  select. When that can't be decided, the request is logged as ambiguous and no schema is
+  applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
+  request method, so they can't pick a handler and return `ambiguous` on such paths: use
+  `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
 - **Rate limiting:** sliding windows in memory, SQLite, Redis and APCu, with a soft limit (429)
   and a flood threshold (403 and a block). Keys are IP and path by default
   (`AIWAF_RATE_KEY_MODE=ip` for IP only). The per-route limits `init` suggests in the manifest

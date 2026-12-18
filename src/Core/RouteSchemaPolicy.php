@@ -3,10 +3,24 @@ namespace AIWAF\Core;
 
 final class RouteSchemaPolicy
 {
+    /**
+     * A simple schema check over manifest routes. On a path with several handlers it uses the one
+     * handler serving $method, and checks nothing when that isn't exactly one; it doesn't know the
+     * request's host or matched route.
+     *
+     * @deprecated Use RouteRisks::reviewFoundMethod(), which AIWAF::protect() uses and which also
+     *             picks the handler by host or by the route the framework matched.
+     */
     public static function inspect(array $routes, string $path, string $method, array $query, array $form,
         ?string $body, bool $strict, array $allow = [], array $exempt = []): ?array
     {
         $entry = self::routeEntry($routes, $path);
+        if (is_array($entry) && PathManifest::hasSeparateHandlers($entry)) {
+            $serving = array_values(array_filter($entry['handlers'], static function ($h) use ($method): bool {
+                return is_array($h) && in_array(strtoupper($method), array_map('strtoupper', (array) ($h['methods'] ?? [])), true);
+            }));
+            $entry = count($serving) === 1 ? $serving[0] : null;
+        }
         if (!is_array($entry) || !isset($entry['inputs']) || !is_array($entry['inputs'])) return null;
         $inputs = $entry['inputs'];
         $method = strtoupper($method);

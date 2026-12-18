@@ -37,6 +37,9 @@ final class RouteRisks
     /** @var array{allow:array<int, string>, exempt:array<int, string>}|null */
     private ?array $strict = null;
     public bool $hasInputs = false;
+    private string $requestHost = '';
+    /** @var array{domain?: string|null, view?: string}|null */
+    private ?array $matchedRoute = null;
 
     public function __construct(?array $manifest)
     {
@@ -53,17 +56,6 @@ final class RouteRisks
                 continue;
             }
             $saved = isset($entry['injection_risks']) && is_array($entry['injection_risks']) ? $entry['injection_risks'] : [];
-            $inputs = null;
-            if (isset($entry['inputs']) && is_array($entry['inputs'])) {
-                $inputs = [];
-                foreach ($entry['inputs'] as $name => $kind) {
-                    $k = is_string($kind) && in_array($kind, self::INPUT_TYPES, true) ? $kind : 'text';
-                    $inputs[(string) $name] = $k;
-                }
-                $this->hasInputs = true;
-            }
-            $complete = $inputs !== null && (($entry['inputs_complete'] ?? false) === true);
-
             $risks = [];
             foreach ($saved as $risk) {
                 if (!is_array($risk)) {
@@ -76,7 +68,37 @@ final class RouteRisks
                 ];
             }
 
-            if ($risks === [] && $inputs === null) {
+            // A route served by several handlers keeps one schema per handler; the request's
+            // method, host or matched route picks one at review time (selectHandler).
+            $handlers = null;
+            if (PathManifest::hasSeparateHandlers($entry)) {
+                $handlers = [];
+                foreach ($entry['handlers'] as $handler) {
+                    if (!is_array($handler)) {
+                        continue;
+                    }
+                    $schema = self::schemaOf($handler);
+                    if ($schema['inputs'] !== null) {
+                        $this->hasInputs = true;
+                    }
+                    $host = strtolower((string) ($handler['host'] ?? ''));
+                    $handlers[] = $schema + [
+                        'host' => $host,
+                        // An unresolved domain never matches a Host header; only a matched route picks it.
+                        'host_pattern' => $host === '' ? null : ($host === PathManifest::UNRESOLVED_HOST ? '~(?!)~' : self::hostPattern($host)),
+                        'methods' => array_values(array_map('strtoupper', array_map('strval', (array) ($handler['methods'] ?? [])))),
+                        'view' => strtolower((string) ($handler['view'] ?? '')),
+                    ];
+                }
+                $schema = self::schemaOf([]);
+            } else {
+                $schema = self::schemaOf($entry);
+                if ($schema['inputs'] !== null) {
+                    $this->hasInputs = true;
+                }
+            }
+
+            if ($risks === [] && $schema['inputs'] === null && $handlers === null) {
                 continue;
             }
 
@@ -92,89 +114,13 @@ final class RouteRisks
                 }
             }
 
-            $nested = [];
-            if (isset($entry['inputs_nested']) && is_array($entry['inputs_nested'])) {
-                foreach ($entry['inputs_nested'] as $name => $keys) {
-                    if (!is_array($keys)) {
-                        continue;
-                    }
-                    $set = [];
-                    foreach ($keys as $k) {
-                        if (is_string($k)) {
-                            $set[$k] = true;
-                        }
-                    }
-                    $nested[(string) $name] = $set;
-                }
-            }
-
-            $byMethod = [];
-            if (isset($entry['inputs_by_method']) && is_array($entry['inputs_by_method'])) {
-                foreach ($entry['inputs_by_method'] as $method => $names) {
-                    if (!is_array($names)) {
-                        continue;
-                    }
-                    $set = [];
-                    foreach ($names as $n) {
-                        if (is_string($n)) {
-                            $set[$n] = true;
-                        }
-                    }
-                    $byMethod[strtoupper((string) $method)] = $set;
-                }
-            }
-
-            $methodTypes = [];
-            if (isset($entry['inputs_types_by_method']) && is_array($entry['inputs_types_by_method'])) {
-                foreach ($entry['inputs_types_by_method'] as $method => $types) {
-                    if (!is_array($types)) {
-                        continue;
-                    }
-                    $typed = [];
-                    foreach ($types as $name => $kind) {
-                        if (is_string($kind) && in_array($kind, self::INPUT_TYPES, true)) {
-                            $typed[(string) $name] = $kind;
-                        }
-                    }
-                    $methodTypes[strtoupper((string) $method)] = $typed;
-                }
-            }
-
-            $locationTypes = [];
-            if (isset($entry['inputs_types_by_location']) && is_array($entry['inputs_types_by_location'])) {
-                foreach ($entry['inputs_types_by_location'] as $method => $locations) {
-                    if (!is_array($locations)) {
-                        continue;
-                    }
-                    $locs = [];
-                    foreach ($locations as $loc => $types) {
-                        if (!in_array((string) $loc, ['query', 'body'], true) || !is_array($types)) {
-                            continue;
-                        }
-                        $typed = [];
-                        foreach ($types as $name => $kind) {
-                            if (is_string($kind) && in_array($kind, self::INPUT_TYPES, true)) {
-                                $typed[(string) $name] = $kind;
-                            }
-                        }
-                        $locs[(string) $loc] = $typed;
-                    }
-                    $locationTypes[strtoupper((string) $method)] = $locs;
-                }
-            }
-
             $this->routes[] = [
                 'path' => $path,
                 'compiled' => $compiled,
                 'risks' => $risks,
-                'inputs' => $inputs,
-                'complete' => $complete,
                 'path_types' => $pathTypes,
-                'by_method' => $byMethod,
-                'nested' => $nested,
-                'method_types' => $methodTypes,
-                'location_types' => $locationTypes,
-            ];
+                'handlers' => $handlers,
+            ] + $schema;
         }
 
         usort($this->routes, static function (array $a, array $b): int {
@@ -208,6 +154,186 @@ final class RouteRisks
             }
             $this->strict = ['allow' => $allow, 'exempt' => $exempt];
         }
+    }
+
+    /**
+     * The input schema of a route or handler entry, normalized.
+     *
+     * @return array{inputs: array<string, string>|null, complete: bool, by_method: array, nested: array, method_types: array, location_types: array}
+     */
+    private static function schemaOf(array $entry): array
+    {
+        $inputs = null;
+        if (isset($entry['inputs']) && is_array($entry['inputs'])) {
+            $inputs = [];
+            foreach ($entry['inputs'] as $name => $kind) {
+                $k = is_string($kind) && in_array($kind, self::INPUT_TYPES, true) ? $kind : 'text';
+                $inputs[(string) $name] = $k;
+            }
+        }
+        $complete = $inputs !== null && (($entry['inputs_complete'] ?? false) === true);
+
+        $nested = [];
+        if (isset($entry['inputs_nested']) && is_array($entry['inputs_nested'])) {
+            foreach ($entry['inputs_nested'] as $name => $keys) {
+                if (!is_array($keys)) {
+                    continue;
+                }
+                $set = [];
+                foreach ($keys as $k) {
+                    if (is_string($k)) {
+                        $set[$k] = true;
+                    }
+                }
+                $nested[(string) $name] = $set;
+            }
+        }
+
+        $byMethod = [];
+        if (isset($entry['inputs_by_method']) && is_array($entry['inputs_by_method'])) {
+            foreach ($entry['inputs_by_method'] as $method => $names) {
+                if (!is_array($names)) {
+                    continue;
+                }
+                $set = [];
+                foreach ($names as $n) {
+                    if (is_string($n)) {
+                        $set[$n] = true;
+                    }
+                }
+                $byMethod[strtoupper((string) $method)] = $set;
+            }
+        }
+
+        $methodTypes = [];
+        if (isset($entry['inputs_types_by_method']) && is_array($entry['inputs_types_by_method'])) {
+            foreach ($entry['inputs_types_by_method'] as $method => $types) {
+                if (!is_array($types)) {
+                    continue;
+                }
+                $typed = [];
+                foreach ($types as $name => $kind) {
+                    if (is_string($kind) && in_array($kind, self::INPUT_TYPES, true)) {
+                        $typed[(string) $name] = $kind;
+                    }
+                }
+                $methodTypes[strtoupper((string) $method)] = $typed;
+            }
+        }
+
+        $locationTypes = [];
+        if (isset($entry['inputs_types_by_location']) && is_array($entry['inputs_types_by_location'])) {
+            foreach ($entry['inputs_types_by_location'] as $method => $locations) {
+                if (!is_array($locations)) {
+                    continue;
+                }
+                $locs = [];
+                foreach ($locations as $loc => $types) {
+                    if (!in_array((string) $loc, ['query', 'body'], true) || !is_array($types)) {
+                        continue;
+                    }
+                    $typed = [];
+                    foreach ($types as $name => $kind) {
+                        if (is_string($kind) && in_array($kind, self::INPUT_TYPES, true)) {
+                            $typed[(string) $name] = $kind;
+                        }
+                    }
+                    $locs[(string) $loc] = $typed;
+                }
+                $locationTypes[strtoupper((string) $method)] = $locs;
+            }
+        }
+
+        return [
+            'inputs' => $inputs,
+            'complete' => $complete,
+            'by_method' => $byMethod,
+            'nested' => $nested,
+            'method_types' => $methodTypes,
+            'location_types' => $locationTypes,
+        ];
+    }
+
+    /** A host template such as "{account}.example.com" as a regular expression. */
+    private static function hostPattern(string $host): string
+    {
+        $parts = preg_split('/(\{[^}]+\})/', $host, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [$host];
+        $regex = '';
+        foreach ($parts as $part) {
+            $regex .= ($part !== '' && $part[0] === '{') ? '[^.]+' : preg_quote($part, '~');
+        }
+        return '~^' . $regex . '$~i';
+    }
+
+    /**
+     * What this request is, for routes with several handlers: its host (from the Host header,
+     * without the port) and, when the framework has already routed it, the route it matched as
+     * ['domain' => string|null, 'view' => "Controller::action"].
+     */
+    public function setRequestContext(string $host, ?array $matched = null): void
+    {
+        $host = strtolower(trim($host));
+        $this->requestHost = preg_replace('/:\d+$/', '', $host) ?? $host;
+        $this->matchedRoute = $matched;
+    }
+
+    /**
+     * The route with the schema of the handler that serves this request, the route unchanged when
+     * it has one schema, null when no handler serves the method, or ['ambiguous' => true] when
+     * more than one could and nothing says which. An ambiguous request is not checked against any
+     * handler's schema, rather than against the wrong one.
+     */
+    private function selectHandler(array $route, string $method): ?array
+    {
+        if ($route['handlers'] === null) {
+            return $route;
+        }
+        $method = strtoupper($method);
+        $candidates = [];
+        foreach ($route['handlers'] as $handler) {
+            $methods = $handler['methods'];
+            if ($method === '' || in_array($method, $methods, true) || ($method === 'HEAD' && in_array('GET', $methods, true))) {
+                $candidates[] = $handler;
+            }
+        }
+        if ($this->matchedRoute !== null) {
+            // The framework already chose the handler: use exactly that one.
+            $domain = strtolower((string) ($this->matchedRoute['domain'] ?? ''));
+            $view = strtolower((string) ($this->matchedRoute['view'] ?? ''));
+            $exact = array_values(array_filter($candidates, static function (array $h) use ($domain, $view): bool {
+                return $h['host'] === $domain && ($view === '' || $h['view'] === $view);
+            }));
+            if ($exact === [] && $view !== '') {
+                // The manifest may not know the domain as Laravel resolved it (a computed domain,
+                // or a stale manifest): the action Laravel matched still identifies the handler.
+                $exact = array_values(array_filter($candidates, static function (array $h) use ($view): bool {
+                    return $h['view'] === $view;
+                }));
+            }
+            $candidates = $exact;
+        } else {
+            $host = $this->requestHost;
+            $candidates = array_values(array_filter($candidates, static function (array $h) use ($host): bool {
+                return $h['host_pattern'] === null || ($host !== '' && preg_match($h['host_pattern'], $host) === 1);
+            }));
+        }
+        $schemaKeys = array_flip(['inputs', 'complete', 'by_method', 'nested', 'method_types', 'location_types']);
+        $distinct = [];
+        foreach ($candidates as $candidate) {
+            $distinct[serialize(array_intersect_key($candidate, $schemaKeys))] = true;
+        }
+        if (count($distinct) > 1) {
+            // Only ambiguous when the candidates would be checked differently.
+            return ['ambiguous' => true, 'path' => $route['path']];
+        }
+        if ($candidates === []) {
+            return null;
+        }
+        $handler = $candidates[0];
+        foreach (['inputs', 'complete', 'by_method', 'nested', 'method_types', 'location_types'] as $key) {
+            $route[$key] = $handler[$key];
+        }
+        return $route;
     }
 
     public function isEmpty(): bool
@@ -311,6 +437,9 @@ final class RouteRisks
 
     /**
      * @return array{action:string, route:string, input?:string, type?:string, rule?:string}|null
+     * @deprecated Passes no request method, so on a path with several handlers (see the
+     *             manifest's `handlers`) it can't pick one and returns action 'ambiguous'.
+     *             Use reviewFoundMethod().
      */
     public function review(string $path, string $query, string $body, int $budget, ?string $found): ?array
     {
@@ -319,6 +448,9 @@ final class RouteRisks
 
     /**
      * @return array{action:string, route:string, input?:string, type?:string, rule?:string}|null
+     * @deprecated Passes no request method, so on a path with several handlers (see the
+     *             manifest's `handlers`) it can't pick one and returns action 'ambiguous'.
+     *             Use reviewFoundMethod().
      */
     public function reviewFound(string $path, string $query, string $body, int $budget, ?string $found, string $source = 'payload'): ?array
     {
@@ -344,7 +476,7 @@ final class RouteRisks
             return null;
         }
         if ($source === 'path') {
-            return $this->reviewPath($path, $budget, $found);
+            return $this->reviewPath($path, $budget, $found, $method);
         }
         return $this->reviewMethod($method, $path, $query, $body, $budget, $found);
     }
@@ -352,9 +484,13 @@ final class RouteRisks
     /**
      * @return array{action:string, route:string, input?:string, type?:string, rule?:string}|null
      */
-    public function reviewPath(string $path, int $budget, string $found): ?array
+    public function reviewPath(string $path, int $budget, string $found, string $method = ''): ?array
     {
         $route = $this->findRoute($path);
+        $route = $route === null ? null : $this->selectHandler($route, $method);
+        if ($route !== null && isset($route['ambiguous'])) {
+            return ['action' => 'ambiguous', 'route' => $route['path']];
+        }
         if ($route === null || $route['inputs'] === null) {
             return null;
         }
@@ -421,6 +557,10 @@ final class RouteRisks
     public function reviewMethod(string $method, string $path, string $query, string $body, int $budget, ?string $found): ?array
     {
         $route = $this->findRoute($path);
+        $route = $route === null ? null : $this->selectHandler($route, $method);
+        if ($route !== null && isset($route['ambiguous'])) {
+            return ['action' => 'ambiguous', 'route' => $route['path']];
+        }
         if ($route === null || $route['inputs'] === null) {
             return null;
         }

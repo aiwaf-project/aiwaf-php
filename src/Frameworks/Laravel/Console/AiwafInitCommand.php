@@ -24,6 +24,10 @@ class AiwafInitCommand extends Command
         $live = $this->liveRoutes();
         if ($live !== []) {
             $routes = $live;
+        } else {
+            foreach (InputSchema::discoveryWarnings() as $warning) {
+                $this->warn($warning);
+            }
         }
 
         $manifest = PathManifest::buildManifest('laravel', $routes, ['schema_version' => '1']);
@@ -66,16 +70,21 @@ class AiwafInitCommand extends Command
             $methods = array_values(array_map('strtoupper', array_map('strval', (array) $route->methods())));
             $actionName = method_exists($route, 'getActionName') ? (string) $route->getActionName() : '';
             $view = $actionName === 'Closure' ? '' : self::shortView($actionName);
+            $host = method_exists($route, 'getDomain') ? (string) $route->getDomain() : '';
             [$norm, $entry] = PathManifest::buildRouteEntry($uri, $methods, $view);
             if (!isset($routes[$norm])) {
+                $entry['handlers'] = PathManifest::addHandler([], $host, $methods, $view);
                 $routes[$norm] = $entry;
                 continue;
             }
+            // Another action (other methods, or another domain) on the same path: it keeps its
+            // own handler entry, and with it its own input schema.
             $routes[$norm]['methods'] = array_values(array_unique(array_merge(
                 (array) ($routes[$norm]['methods'] ?? []),
                 $entry['methods']
             )));
             sort($routes[$norm]['methods']);
+            $routes[$norm]['handlers'] = PathManifest::addHandler((array) ($routes[$norm]['handlers'] ?? []), $host, $methods, $view);
         }
         return $routes;
     }

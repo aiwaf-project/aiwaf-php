@@ -29,6 +29,12 @@ class AiwafMiddleware
                     $routeOptions = RouteAttributeResolver::resolveController($controller);
                 }
             }
+            // The route Laravel matched, so AIWAF checks inputs against this action's schema when
+            // several actions (other methods, other domains) share the path.
+            $routeOptions['matched_route'] = [
+                'domain' => method_exists($route, 'getDomain') ? $route->getDomain() : null,
+                'view' => self::shortView(method_exists($route, 'getActionName') ? (string) $route->getActionName() : ''),
+            ];
         }
 
         AIWAF::beginRequest(['start_time' => $start]);
@@ -41,5 +47,16 @@ class AiwafMiddleware
         AIWAF::recordResponse($status, microtime(true) - $start);
 
         return $response;
+    }
+
+    /** "App\\Http\\Controllers\\OrderController@store" as "OrderController::store", as the manifest names it. */
+    private static function shortView(string $actionName): string
+    {
+        if ($actionName === '' || $actionName === 'Closure') {
+            return '';
+        }
+        [$class, $method] = array_pad(explode('@', $actionName, 2), 2, '__invoke');
+        $parts = explode('\\', $class);
+        return end($parts) . '::' . $method;
     }
 }

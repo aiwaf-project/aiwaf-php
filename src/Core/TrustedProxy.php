@@ -77,6 +77,25 @@ final class TrustedProxy
         return $realIp !== '' ? $realIp : ($peer !== '' ? $peer : ($peerText !== '' ? $peerText : '0.0.0.0'));
     }
 
+    /**
+     * The host the client asked for: X-Forwarded-Host when the peer is a trusted proxy (the
+     * entry that proxy added, the rightmost), otherwise Host, then SERVER_NAME. Used to pick
+     * which handler's input schema applies when a path is served on several domains.
+     */
+    public static function requestHost(array $server, $configured = null): string
+    {
+        $forwarded = trim((string) ($server['HTTP_X_FORWARDED_HOST'] ?? ''));
+        $peer = self::normalize(trim((string) ($server['REMOTE_ADDR'] ?? '')));
+        if ($forwarded !== '' && strlen($forwarded) <= 1024 && $peer !== '' && self::inRanges($peer, self::ranges($configured))) {
+            $parts = explode(',', $forwarded);
+            $last = trim((string) end($parts));
+            if ($last !== '') {
+                return $last;
+            }
+        }
+        return (string) ($server['HTTP_HOST'] ?? $server['SERVER_NAME'] ?? '');
+    }
+
     private static function ranges($configured): array
     {
         if ($configured === null) {

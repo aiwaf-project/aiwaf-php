@@ -211,6 +211,9 @@ switch ($command) {
 
         try {
             $routes = InputSchema::discoverRoutes($source, $framework);
+            foreach (InputSchema::discoveryWarnings() as $warning) {
+                fwrite(STDERR, "Warning: $warning\n");
+            }
             if ($routes === []) {
                 $initRun->stage = TelemetryHook::STAGE_WRITE;
                 $initRun->finish(false);

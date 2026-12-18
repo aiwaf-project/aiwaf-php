@@ -249,6 +249,12 @@ class AIWAF
                 ];
             }
             $routeRisks = new \AIWAF\Core\RouteRisks($manifestForRisks);
+            // Picks the handler's schema on paths with several handlers; a framework adapter that
+            // has already routed the request passes the route it matched as 'matched_route'.
+            $routeRisks->setRequestContext(
+                \AIWAF\Core\TrustedProxy::requestHost($_SERVER),
+                isset($routeOptions['matched_route']) && is_array($routeOptions['matched_route']) ? $routeOptions['matched_route'] : null
+            );
         }
 
         $queryStr = isset($_SERVER['QUERY_STRING']) ? (string) $_SERVER['QUERY_STRING'] : http_build_query($_GET);

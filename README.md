@@ -54,7 +54,7 @@ Run these from your project's root folder.
    vendor/bin/aiwaf init
    ```
 
-   For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. Prefer Artisan when you can run it.
+   For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. If `bootstrap/app.php` registers routes with `withRouting(using: ...)`, the CLI can't follow them without running the app: it warns and tells you to run `php artisan aiwaf:init`. Prefer Artisan when you can run it.
 
 4. Start with `AIWAF_PROFILE=monitor`, which logs what AIWAF would block and allows the request. Check the log, then switch to `balanced` or `strict`.
 
@@ -156,7 +156,7 @@ Values are normalized and unwrapped across `\uXXXX`, `\xXX`, `%uXXXX`, HTML enti
 
 ## Route Manifests, Method Inference, Declarations & Schema Enforcement
 
-Running `vendor/bin/aiwaf init` (in Laravel, `php artisan aiwaf:init`, which takes routes from Laravel's router) discovers routes, merges cross-file AST & `FormRequest` schemas, runs static injection analysis, and writes `.aiwaf/paths.json` atomically.
+Running `vendor/bin/aiwaf init` (in Laravel, `php artisan aiwaf:init`, which takes routes from Laravel's router, domains included) discovers routes, merges cross-file AST & `FormRequest` schemas, runs static injection analysis, and writes `.aiwaf/paths.json` atomically.
 
 ### Route-Specific Injection Checks (`RouteRisks`)
 
@@ -172,6 +172,16 @@ For each route, `.aiwaf/paths.json` records:
 - `inferred_methods` (`MethodInference`): inferred from attributes, `$request->isMethod()`, payload reads (`$_POST`, `$_FILES`, `FormRequest`), and path tokens (`create`, `upload`, `delete`, `login`, etc.)
 - `request_declarations` (`RequestDeclarations`): declared or AST-inferred body media types (`application/json`, `multipart/form-data`, `application/x-www-form-urlencoded`) and body limits
 - `inputs_complete` & `inputs_incomplete`: reason codes (`raw_body`, `dynamic_key`, `container_whole`, `observed`, `not_audited`, etc.)
+- `handlers`: each action that serves the path, with its `host` (Laravel route domain, empty for any host), `methods` and `view`. When a path has more than one handler, for example `GET /orders` and `POST /orders` served by different actions, or the same path on two subdomains, the input fields above are written on each handler instead of on the route.
+
+For a request to a path with several handlers, AIWAF checks inputs only against the handler that serves it:
+- In Laravel, the `aiwaf` middleware passes the route Laravel matched, so its own action's schema is used.
+- Elsewhere, AIWAF picks the handler by the request method and the `Host` header.
+- Behind a trusted proxy (`AIWAF_TRUSTED_PROXIES`), the host comes from `X-Forwarded-Host`.
+- If more than one handler could serve the request with different schemas and nothing says which (for example one handler for any host and one for a subdomain that both accept `POST`), the request is logged as `Route schema ambiguous` and no handler's schema is applied to it, rather than the wrong one.
+- A route domain computed at runtime (with `config()` or `env()`) can't be read by `vendor/bin/aiwaf init`; it's recorded as `"host": "?"` with a warning. Such a handler is selected only through the route Laravel matched, so run `php artisan aiwaf:init`.
+
+Only input schemas are kept per handler. Method validation and route injection-risk checks still use the whole path: the allowed methods are those of all its handlers, and risks found in any of its actions apply to all its requests. In Laravel, the middleware validates methods against the matched route instead.
 
 At runtime (`RouteSchemaPolicy` / `AIWAF_ROUTE_SCHEMA_MODE=monitor|enforce|off`):
 1. Typed inputs mismatching their expected type trigger `schema_type_mismatch`.

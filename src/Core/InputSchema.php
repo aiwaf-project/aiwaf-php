@@ -9,11 +9,27 @@ namespace AIWAF\Core;
  */
 final class InputSchema
 {
+    /** @var array<int, string> */
+    private static array $warnings = [];
+
+    /**
+     * What the last discoverRoutes() call couldn't read, for init to show: route files that
+     * didn't parse, and routing set up in code (withRouting(using: ...)) that only the running
+     * app can resolve.
+     *
+     * @return array<int, string>
+     */
+    public static function discoveryWarnings(): array
+    {
+        return self::$warnings;
+    }
+
     /**
      * @return array<string, array<string, mixed>>
      */
     public static function discoverRoutes(string $rootPath, string $framework = 'auto'): array
     {
+        self::$warnings = [];
         $root = realpath($rootPath) ?: $rootPath;
         if (!is_dir($root)) {
             return [];
@@ -59,15 +75,19 @@ final class InputSchema
         $scan = glob($routesDir . '/*.php') ?: [];
         if (class_exists(\PhpParser\ParserFactory::class)) {
             // Prefixes, groups, chained and resource routes, as Laravel registers them.
-            foreach (LaravelRoutes::discover($root, $failed) as $route) {
+            foreach (LaravelRoutes::discover($root, $failed, $unresolved) as $route) {
                 [$norm, $entry] = PathManifest::buildRouteEntry($route['path'], $route['methods'], $route['view']);
+                $entry['handlers'] = $route['handlers'] ?? [];
                 self::mergeRouteEntry($routes, $norm, $entry);
             }
             // A file the parser couldn't read still gets the plain scan below, with a warning,
             // rather than leaving its routes out of the manifest.
             $scan = $failed;
             foreach ($failed as $file) {
-                trigger_error('AIWAF: could not parse ' . $file . '; its routes were found by a plain scan, without group prefixes.', E_USER_WARNING);
+                self::$warnings[] = 'Could not parse ' . $file . '; its routes were found by a plain scan, without group prefixes.';
+            }
+            foreach ($unresolved as $what) {
+                self::$warnings[] = ucfirst($what) . '. Run `php artisan aiwaf:init` instead: it reads the routes from Laravel itself.';
             }
         }
         // Without php-parser, a plain scan of route files that knows only the /api prefix.
@@ -182,7 +202,13 @@ final class InputSchema
 
     private static function mergeRouteEntry(array &$routes, string $path, array $entry): void
     {
+        // Each handler of the path (host, methods, controller action) is kept, so a GET and a POST
+        // served by different actions keep their own input schemas.
+        $handlers = isset($entry['handlers']) && is_array($entry['handlers'])
+            ? $entry['handlers']
+            : PathManifest::addHandler([], '', (array) ($entry['methods'] ?? []), (string) ($entry['view'] ?? ''));
         if (!isset($routes[$path])) {
+            $entry['handlers'] = $handlers;
             $routes[$path] = $entry;
             return;
         }
@@ -193,6 +219,14 @@ final class InputSchema
         sort($routes[$path]['methods']);
         if (!empty($entry['view']) && empty($routes[$path]['view'])) {
             $routes[$path]['view'] = $entry['view'];
+        }
+        foreach ($handlers as $handler) {
+            $routes[$path]['handlers'] = PathManifest::addHandler(
+                (array) ($routes[$path]['handlers'] ?? []),
+                (string) ($handler['host'] ?? ''),
+                (array) ($handler['methods'] ?? []),
+                (string) ($handler['view'] ?? '')
+            );
         }
     }
 
@@ -216,30 +250,37 @@ final class InputSchema
             }
         }
 
-        foreach ($routes as $path => &$entry) {
-            $view = strtolower((string) ($entry['view'] ?? ''));
-            $schema = null;
-            if ($view !== '') {
-                $schema = $byView[$view] ?? null;
-                if ($schema === null) {
-                    $shortView = strpos($view, '\\') !== false ? substr($view, strrpos($view, '\\') + 1) : $view;
-                    $schema = $byView[$shortView] ?? null;
-                }
+        $schemaFor = static function (string $view) use ($byView): ?array {
+            $view = strtolower($view);
+            if ($view === '') {
+                return null;
             }
+            $schema = $byView[$view] ?? null;
+            if ($schema === null) {
+                $shortView = strpos($view, '\\') !== false ? substr($view, strrpos($view, '\\') + 1) : $view;
+                $schema = $byView[$shortView] ?? null;
+            }
+            return $schema;
+        };
+
+        foreach ($routes as $path => &$entry) {
+            if (PathManifest::hasSeparateHandlers($entry)) {
+                // Several handlers: each gets its own action's schema, and the route none.
+                foreach (PathManifest::HANDLER_SCHEMA_FIELDS as $field) {
+                    unset($entry[$field]);
+                }
+                foreach ($entry['handlers'] as &$handler) {
+                    $schema = $schemaFor((string) ($handler['view'] ?? ''));
+                    if ($schema !== null) {
+                        self::applySchema($handler, $schema);
+                    }
+                }
+                unset($handler);
+                continue;
+            }
+            $schema = $schemaFor((string) ($entry['view'] ?? ''));
             if ($schema !== null) {
-                if ($schema['has_inputs'] ?? true) {
-                    $entry['inputs'] = (array) ($schema['inputs'] ?? []);
-                    $entry['inputs_complete'] = (bool) ($schema['inputs_complete'] ?? true);
-                    $entry['inputs_incomplete'] = (array) ($schema['inputs_incomplete'] ?? []);
-                    $entry['inputs_types_by_location'] = (array) ($schema['inputs_types_by_location'] ?? []);
-                    $entry['inputs_nested'] = (array) ($schema['inputs_nested'] ?? []);
-                }
-                if (!empty($schema['inferred_methods']) && is_array($schema['inferred_methods'])) {
-                    $entry['inferred_methods'] = $schema['inferred_methods'];
-                }
-                if (!empty($schema['request_declarations']) && is_array($schema['request_declarations'])) {
-                    $entry['request_declarations'] = $schema['request_declarations'];
-                }
+                self::applySchema($entry, $schema);
             } elseif (empty($entry['methods'])) {
                 // A guess from words in the path is a hint only. Writing it to 'methods' would make
                 // runtime method validation reject GET on pages like /blog/post/hello or /user/edit.php.
@@ -252,5 +293,23 @@ final class InputSchema
         unset($entry);
 
         return $routes;
+    }
+
+    /** An audited action's input schema, written onto a route or one of its handlers. */
+    private static function applySchema(array &$target, array $schema): void
+    {
+        if ($schema['has_inputs'] ?? true) {
+            $target['inputs'] = (array) ($schema['inputs'] ?? []);
+            $target['inputs_complete'] = (bool) ($schema['inputs_complete'] ?? true);
+            $target['inputs_incomplete'] = (array) ($schema['inputs_incomplete'] ?? []);
+            $target['inputs_types_by_location'] = (array) ($schema['inputs_types_by_location'] ?? []);
+            $target['inputs_nested'] = (array) ($schema['inputs_nested'] ?? []);
+        }
+        if (!empty($schema['inferred_methods']) && is_array($schema['inferred_methods'])) {
+            $target['inferred_methods'] = $schema['inferred_methods'];
+        }
+        if (!empty($schema['request_declarations']) && is_array($schema['request_declarations'])) {
+            $target['request_declarations'] = $schema['request_declarations'];
+        }
     }
 }
