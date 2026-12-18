@@ -7,6 +7,18 @@ class PathManifest
     const SCHEMA_VERSION = "1.0";
     const DEFAULT_MANIFEST_PATH = ".aiwaf/paths.json";
 
+    /** loadManifest() ignores a larger file, so the runtime would run without it. */
+    const MAX_MANIFEST_BYTES = 2097152;
+
+    /** Written by every build and not part of the policy: comparisons leave them out. */
+    const VOLATILE_FIELDS = ['generated_at', 'context_hash', 'policy_hash'];
+
+    /** Lists whose order carries no meaning, sorted before policies are compared; others keep theirs. */
+    const UNORDERED_LISTS = [
+        'methods', 'implicit_methods', 'inferred_methods', 'handlers', 'injection_risks',
+        'inputs_incomplete', 'request_declarations',
+    ];
+
     /**
      * Input-schema fields that describe one handler. When a path has more than one handler (GET
      * and POST served by different actions, or the same path on two hosts), these are written
@@ -249,10 +261,289 @@ class PathManifest
         return implode('; ', $parts);
     }
 
+    /**
+     * Why AIWAF couldn't use this manifest as written, or [] when it can: it must have routes of
+     * the shape the route checks read, and encode as JSON within the size loadManifest() reads.
+     *
+     * @return array<int, string>
+     */
+    public static function validateManifest(array $manifest): array
+    {
+        $routes = $manifest['routes'] ?? null;
+        if (!is_array($routes) || $routes === []) {
+            return ['no routes were found'];
+        }
+        $errors = [];
+        foreach ($routes as $path => $entry) {
+            if (!is_array($entry)) {
+                $errors[] = "route $path is not an object";
+                continue;
+            }
+            foreach (array_merge([$entry], array_values(array_filter((array) ($entry['handlers'] ?? []), 'is_array'))) as $part) {
+                $methods = $part['methods'] ?? [];
+                if (!is_array($methods) || array_filter($methods, static fn ($m): bool => !is_string($m)) !== []) {
+                    $errors[] = "route $path has methods that aren't a list of names";
+                }
+                $inputs = $part['inputs'] ?? [];
+                if (!is_array($inputs) || array_filter($inputs, static fn ($t): bool => !is_string($t)) !== []) {
+                    $errors[] = "route $path has inputs that aren't name => type";
+                }
+            }
+            // The route checks skip entries of the wrong shape rather than fail, so a risk or a
+            // handler written wrongly would silently not apply.
+            $risks = $entry['injection_risks'] ?? [];
+            if (!is_array($risks) || array_filter($risks, static fn ($r): bool => !is_array($r) || !is_string($r['sink'] ?? null)) !== []) {
+                $errors[] = "route $path has injection_risks that aren't objects with a sink";
+            }
+            $handlers = $entry['handlers'] ?? [];
+            if (!is_array($handlers) || array_filter($handlers, static fn ($h): bool => !is_array($h)) !== []) {
+                $errors[] = "route $path has handlers that aren't objects";
+            }
+            if (!is_array($entry['protections'] ?? [])) {
+                $errors[] = "route $path has protections that aren't an object";
+            }
+        }
+        if ($errors !== []) {
+            return array_values(array_unique($errors));
+        }
+        $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            return ["it can't be written as JSON (" . json_last_error_msg() . ')'];
+        }
+        if (strlen($json) + 1 > self::MAX_MANIFEST_BYTES) {
+            return ['it would be ' . (strlen($json) + 1) . ' bytes, over the ' . self::MAX_MANIFEST_BYTES . ' AIWAF loads'];
+        }
+        return [];
+    }
+
+    /**
+     * How a deployed manifest's policy differs from a freshly generated one: routes it lacks
+     * (missing), routes whose policy differs (changed: methods, limits, input schemas, risks,
+     * handlers) and routes no longer generated (removed). The build's timestamp and hashes, key
+     * order and formatting are ignored; [] when the policies are the same. Without $audited, what
+     * the audit infers (input schemas, injection risks) is left out on both sides.
+     *
+     * @return array<int, array{kind: string, path: string, detail: string}>
+     */
+    public static function comparePolicies(array $deployed, array $generated, bool $audited = true): array
+    {
+        [$deployed, $generated] = [self::canonicalPolicy($deployed, $audited), self::canonicalPolicy($generated, $audited)];
+        $issues = [];
+        $deployedRoutes = is_array($deployed['routes'] ?? null) ? $deployed['routes'] : [];
+        $generatedRoutes = is_array($generated['routes'] ?? null) ? $generated['routes'] : [];
+        unset($deployed['routes'], $generated['routes']);
+        $top = self::fieldDiff($deployed, $generated);
+        if ($top !== []) {
+            $issues[] = ['kind' => 'changed', 'path' => '(manifest)', 'detail' => implode('; ', $top)];
+        }
+        foreach ($generatedRoutes as $path => $entry) {
+            $path = (string) $path;
+            if (!array_key_exists($path, $deployedRoutes)) {
+                $issues[] = ['kind' => 'missing', 'path' => $path, 'detail' => ''];
+            } elseif ($deployedRoutes[$path] !== $entry) {
+                $old = is_array($deployedRoutes[$path]) ? $deployedRoutes[$path] : [];
+                $issues[] = ['kind' => 'changed', 'path' => $path, 'detail' => implode('; ', self::fieldDiff($old, is_array($entry) ? $entry : []))];
+            }
+        }
+        foreach (array_diff_key($deployedRoutes, $generatedRoutes) as $path => $_) {
+            $issues[] = ['kind' => 'removed', 'path' => (string) $path, 'detail' => ''];
+        }
+        usort($issues, static fn (array $a, array $b): int => [$a['path'], $a['kind']] <=> [$b['path'], $b['kind']]);
+        return $issues;
+    }
+
+    /**
+     * Where init couldn't infer a route's inputs completely, so a matching policy isn't proof the
+     * schema is right: closures and actions the audit never read (not analyzed), and actions that
+     * read inputs it couldn't name. $report is the audit's report; its reasons are given where an
+     * action has them.
+     *
+     * @return array<int, array{path: string, action: string, reason: string}>
+     */
+    public static function inferenceGaps(array $manifest, array $report): array
+    {
+        $incomplete = array_values(array_filter((array) ($report['inputs'] ?? []), static fn ($e): bool =>
+            is_array($e) && ($e['inputs_complete'] ?? true) === false));
+        $analyzed = isset($report['analyzed']) && is_array($report['analyzed'])
+            ? array_values(array_filter($report['analyzed'], 'is_array')) : null;
+        $gaps = [];
+        foreach ((array) ($manifest['routes'] ?? []) as $path => $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $parts = self::hasSeparateHandlers($entry) ? array_filter($entry['handlers'], 'is_array') : [$entry];
+            foreach ($parts as $part) {
+                $view = (string) ($part['view'] ?? '');
+                if ($view === '') {
+                    $gaps[] = ['path' => (string) $path, 'action' => 'closure', 'reason' => "closures aren't analyzed"];
+                    continue;
+                }
+                if ($analyzed !== null && array_filter($analyzed, static fn (array $fn): bool => self::sameAction($view, $fn)) === []) {
+                    $gaps[] = ['path' => (string) $path, 'action' => self::shortView($view),
+                        'reason' => "its code wasn't among the analyzed files (vendor/ is skipped)"];
+                    continue;
+                }
+                if (($part['inputs_complete'] ?? null) !== false) {
+                    continue;
+                }
+                $reasons = [];
+                foreach ($incomplete as $e) {
+                    if (self::sameAction($view, $e)) {
+                        foreach ((array) ($e['inputs_incomplete'] ?? []) as $r) {
+                            if (is_array($r)) {
+                                $reasons[] = trim((string) ($r['code'] ?? '') . ' ' . (string) ($r['detail'] ?? ''));
+                            }
+                        }
+                    }
+                }
+                $reasons = array_values(array_unique(array_filter($reasons)));
+                $gaps[] = ['path' => (string) $path, 'action' => self::shortView($view),
+                    'reason' => $reasons === [] ? 'some inputs could not be named' : 'reads ' . implode(', ', $reasons)];
+            }
+        }
+        return $gaps;
+    }
+
+    /** The policy as data: JSON round trip, volatile fields dropped, keys sorted, lists in a fixed order. */
+    private static function canonicalPolicy(array $manifest, bool $audited = true): array
+    {
+        $manifest = json_decode((string) json_encode($manifest), true);
+        $manifest = is_array($manifest) ? $manifest : [];
+        foreach (self::VOLATILE_FIELDS as $field) {
+            unset($manifest[$field]);
+        }
+        if (is_array($manifest['routes'] ?? null)) {
+            $routes = [];
+            foreach ($manifest['routes'] as $path => $entry) {
+                if (!$audited && is_array($entry)) {
+                    $entry = self::withoutAuditFields($entry);
+                    foreach ((array) ($entry['handlers'] ?? []) as $i => $handler) {
+                        $entry['handlers'][$i] = is_array($handler) ? self::withoutAuditFields($handler) : $handler;
+                    }
+                }
+                $routes[Exemptions::normalizePath((string) $path, null)] = $entry;
+            }
+            $manifest['routes'] = $routes;
+        }
+        if (!$audited) {
+            unset($manifest['input_sources']);
+        }
+        return self::canonical($manifest);
+    }
+
+    private static function withoutAuditFields(array $entry): array
+    {
+        foreach (array_merge(self::HANDLER_SCHEMA_FIELDS, ['injection_risks']) as $field) {
+            unset($entry[$field]);
+        }
+        return $entry;
+    }
+
+    /**
+     * Keys sorted, and the lists in UNORDERED_LISTS in a fixed order. Other arrays keep their
+     * order: a map with numeric keys (inputs named 0 and 1) reads like a list after JSON.
+     *
+     * @param mixed $value
+     * @return mixed
+     */
+    private static function canonical($value, string $field = '')
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+        foreach ($value as $key => $item) {
+            $value[$key] = self::canonical($item, is_string($key) ? $key : '');
+        }
+        if (in_array($field, self::UNORDERED_LISTS, true) && array_is_list($value)) {
+            usort($value, static fn ($a, $b): int => strcmp((string) json_encode($a), (string) json_encode($b)));
+            return $value;
+        }
+        if (!array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+        return $value;
+    }
+
+    /**
+     * A short fingerprint of each external input source merged into the policy (OpenAPI,
+     * recorded, declared inputs), so a check run with other sources says so.
+     *
+     * @param array<string, mixed> $sources
+     * @return array<string, string>
+     */
+    public static function sourceFingerprints(array $sources): array
+    {
+        $out = [];
+        foreach ($sources as $name => $data) {
+            $out[(string) $name] = substr(hash('sha256', (string) json_encode(self::canonical($data))), 0, 16);
+        }
+        ksort($out);
+        return $out;
+    }
+
+    /**
+     * The fields that differ between two canonical objects, inputs and handlers in detail.
+     *
+     * @return array<int, string>
+     */
+    private static function fieldDiff(array $old, array $new, string $prefix = ''): array
+    {
+        $parts = [];
+        $fields = array_keys($old + $new);
+        sort($fields, SORT_STRING);
+        foreach ($fields as $field) {
+            $was = $old[$field] ?? null;
+            $now = $new[$field] ?? null;
+            if ($was === $now && array_key_exists($field, $old) === array_key_exists($field, $new)) {
+                continue;
+            }
+            if ($field === 'inputs' && is_array($was) && is_array($now)) {
+                $changes = [];
+                foreach ($now as $name => $type) {
+                    if (!array_key_exists($name, $was)) {
+                        $changes[] = '+' . $name;
+                    } elseif ($was[$name] !== $type) {
+                        $changes[] = $name . ' ' . json_encode($was[$name]) . ' -> ' . json_encode($type);
+                    }
+                }
+                foreach (array_diff_key($was, $now) as $name => $_) {
+                    $changes[] = '-' . $name;
+                }
+                $parts[] = $prefix . 'inputs ' . implode(', ', $changes);
+            } elseif ($field === 'handlers' && is_array($was) && is_array($now)) {
+                $index = static function (array $handlers): array {
+                    $out = [];
+                    foreach ($handlers as $h) {
+                        if (is_array($h)) {
+                            $key = trim(implode(',', (array) ($h['methods'] ?? [])) . ' ' . (string) ($h['host'] ?? ''))
+                                . ' ' . ((string) ($h['view'] ?? '') === '' ? 'closure' : self::shortView((string) $h['view']));
+                            $out[$key] = $h;
+                        }
+                    }
+                    return $out;
+                };
+                [$oldHandlers, $newHandlers] = [$index($was), $index($now)];
+                foreach ($newHandlers as $key => $h) {
+                    if (!isset($oldHandlers[$key])) {
+                        $parts[] = $prefix . 'handler ' . $key . ' added';
+                    } elseif ($oldHandlers[$key] !== $h) {
+                        $parts = array_merge($parts, self::fieldDiff($oldHandlers[$key], $h, $prefix . $key . ': '));
+                    }
+                }
+                foreach (array_diff_key($oldHandlers, $newHandlers) as $key => $_) {
+                    $parts[] = $prefix . 'handler ' . $key . ' removed';
+                }
+            } else {
+                $parts[] = $prefix . $field . (array_key_exists($field, $old) ? (array_key_exists($field, $new) ? ' changed' : ' removed') : ' added');
+            }
+        }
+        return $parts;
+    }
+
     public static function loadManifest(string $manifestPath = self::DEFAULT_MANIFEST_PATH): ?array
     {
         $manifestPath = self::resolvePath($manifestPath);
-        if (!is_file($manifestPath) || filesize($manifestPath) > 2097152) {
+        if (!is_file($manifestPath) || filesize($manifestPath) > self::MAX_MANIFEST_BYTES) {
             return null;
         }
         $manifest = json_decode((string) file_get_contents($manifestPath), true);
@@ -533,7 +824,11 @@ class PathManifest
         if (!is_dir($dir) && !mkdir($dir, 0777, true) && !is_dir($dir)) {
             throw new \RuntimeException('Unable to create manifest directory: ' . $dir);
         }
-        $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            throw new \RuntimeException('Unable to encode manifest: ' . json_last_error_msg());
+        }
+        $json .= "\n";
         $tmp = $dir . DIRECTORY_SEPARATOR . '.' . basename($outputPath) . '.' . bin2hex(random_bytes(6)) . '.tmp';
         if (file_put_contents($tmp, $json, LOCK_EX) === false || !@rename($tmp, $outputPath)) {
             @unlink($tmp);

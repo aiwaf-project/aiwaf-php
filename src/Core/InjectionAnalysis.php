@@ -59,6 +59,7 @@ final class InjectionAnalysis
 
         $findings = [];
         $inputs = [];
+        $analyzed = [];
         $errors = [];
         $parsedFiles = [];
 
@@ -99,6 +100,9 @@ final class InjectionAnalysis
             foreach ($result['inputs'] as $inp) {
                 $inputs[] = $inp;
             }
+            foreach ($result['analyzed'] as $fn) {
+                $analyzed[] = $fn;
+            }
         }
 
         return [
@@ -107,6 +111,9 @@ final class InjectionAnalysis
             'files_scanned' => count($files),
             'findings' => $findings,
             'inputs' => $inputs,
+            // Every function and method read, whether or not it reads inputs: a route action
+            // missing here was never analyzed (vendor/ is skipped), so its schema is unknown.
+            'analyzed' => $analyzed,
             'errors' => $errors,
         ];
     }
@@ -271,12 +278,13 @@ final class InjectionAnalysis
 
     /**
      * @param array<int, Node> $stmts
-     * @return array{findings:array<int, array<string, mixed>>, inputs:array<int, array<string, mixed>>}
+     * @return array{findings:array<int, array<string, mixed>>, inputs:array<int, array<string, mixed>>, analyzed:array<int, array{file:string, function:string, qualified:string}>}
      */
     private static function analyzeAst(array $stmts, string $file, ?ProjectIndex $project = null): array
     {
         $findings = [];
         $inputs = [];
+        $analyzed = [];
 
         // Analyze top-level statements and every function / class method with cross-file project context.
         $scopes = self::collectScopes($stmts, $project, $file);
@@ -295,6 +303,9 @@ final class InjectionAnalysis
             // The fully qualified action (App\Http\Controllers\Shop\OrderController::store)
             // identifies it; 'function' keeps the short name for display.
             $qualified = (string) ($scope['qualified'] ?? '');
+            if ($qualified !== '') {
+                $analyzed[] = ['file' => $file, 'function' => $scope['name'], 'qualified' => $qualified];
+            }
             foreach ($res['findings'] as $f) {
                 $f['qualified'] = $qualified;
                 $findings[] = $f;
@@ -305,7 +316,7 @@ final class InjectionAnalysis
             }
         }
 
-        return ['findings' => $findings, 'inputs' => $inputs];
+        return ['findings' => $findings, 'inputs' => $inputs, 'analyzed' => $analyzed];
     }
 
     /**

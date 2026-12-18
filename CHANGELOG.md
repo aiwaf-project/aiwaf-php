@@ -34,6 +34,20 @@ Runtime dependency: `nikic/php-parser`.
   applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
   request method, so they can't pick a handler and return `ambiguous` on such paths: use
   `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
+- **`aiwaf:init --check`:** `php artisan aiwaf:init --check` builds the route policy in memory
+  and compares it with the deployed file, writing nothing. It exits with status 1 if the file
+  is missing, invalid or out of date, listing each route missing from it, changed (naming what
+  changed, such as `inputs +coupon`) or no longer generated, so a controller that starts reading
+  a new field on an unchanged route fails CI. It compares the policy, not the build time, hashes
+  or formatting, and lists the actions whose inputs `init` couldn't fully infer (closures,
+  actions in `vendor/` or outside the analyzed path, `$request->all()`) as not verified. The
+  manifest records which external input sources (OpenAPI, recorded, declared) shaped it, and
+  `--check` names a difference in them as a likely cause. The audit report gains `analyzed`,
+  every function and method it read. `aiwaf:init` itself now validates the policy before
+  writing it and leaves the existing file alone when it finds no routes or the result has
+  routes, risks or handlers of the wrong shape (a first run with no routes still writes); `PathManifest::writeManifest()` throws instead of writing an empty file when the
+  manifest can't be encoded. New `PathManifest::validateManifest()`, `comparePolicies()` and
+  `inferenceGaps()`.
 - **Stale manifest check:** `php artisan aiwaf:diagnose` compares `.aiwaf/paths.json` with the
   routes Laravel serves and fails (exit status 1) when a route is missing, changed (methods,
   domain, controller action, parameter names) or removed, listing each and telling you to rerun

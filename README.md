@@ -56,23 +56,19 @@ Run these from your project's root folder.
 
    For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. If `bootstrap/app.php` registers routes with `withRouting(using: ...)`, the CLI can't follow them without running the app: it warns and tells you to run `php artisan aiwaf:init`. Prefer Artisan when you can run it.
 
-   Run `init` again whenever routes change or a controller reads other fields. To catch a deploy that changed routes without it, run this in CI:
+   `init` checks the policy it builds before writing it: if it finds no routes, or the result couldn't be used (not valid JSON, over 2 MB, or routes, risks or handlers of the wrong shape), it reports why and leaves the existing file as it is. The first run on an app with no routes yet writes an empty policy, with a warning.
+
+   Run `init` again whenever routes change or a controller reads other fields. To catch a deploy that forgot to, run this in CI:
 
    ```bash
-   php artisan aiwaf:diagnose
+   php artisan aiwaf:init --check
    ```
 
-   It compares the manifest with the routes Laravel serves and exits with status 1 if any route is missing from the manifest, changed (methods, domain, controller action or parameter names) or no longer served, listing each one (`--json` reports them under `route_manifest`). A manifest that exists but can't be read also fails it.
+   It builds the policy in memory, the same way `init` does, and compares it with the deployed file. It writes nothing, and exits with status 1 if the file is missing, invalid or out of date, listing each route that is missing from it, changed or no longer generated. A changed route names what changed, such as `inputs +coupon` when a controller starts reading `coupon` on the same URL and method. The policy is compared, not the build time, hashes, key order or formatting. Pass the same `path` and `--output` you generate with, and set the same `AIWAF_OPENAPI_PATH`, `AIWAF_RECORDED_INPUTS_PATH` and `AIWAF_DECLARED_INPUTS_PATH`: the schemas merge those sources, the manifest records which were used, and `--check` says so when this run's sources differ.
 
-   A missing manifest is only a warning, since apps that don't use generated policies have none. If you deploy one, add `--require-manifest` so a deploy that leaves the file out fails too:
+   A matching file is only as complete as what `init` can infer. When it can't name every field an action reads (a closure, an action in `vendor/` or outside `path`, which the audit doesn't read, or `$request->all()`), `--check` lists those actions as not verified, rather than calling the policy verified. With `--no-audit`, only routes and generated limits are compared.
 
-   ```bash
-   php artisan aiwaf:diagnose --require-manifest
-   ```
-
-   These manifest checks are Laravel-only for now: Symfony's `bin/console aiwaf:diagnose` doesn't compare routes or accept `--require-manifest`. In `--json` output, `ok` is false whenever the command fails, manifest included, while `valid` covers the configuration only; `route_manifest.missing_routes` counts routes the manifest lacks, and a missing manifest file is `status: no_manifest`.
-
-   `diagnose` checks route registrations only. When a controller starts reading other fields, its route doesn't change, so `diagnose` still passes: rerun `init` whenever that happens too, since its audit reads the code.
+   `--check` is Laravel-only for now; elsewhere, rerun `vendor/bin/aiwaf init` when routes or controllers change. `php artisan aiwaf:diagnose` is for runtime problems such as the storage and rate-limit backends. It also reports a manifest that is missing or no longer matches Laravel's routes, but it can't see a controller that reads new fields, so use `init --check` to verify the policy.
 
    A stale manifest never blocks traffic. Routes it lacks, and routes now served by another action or a closure, get the general checks without the old route's schema or risk rules, and the request is logged as `Route manifest out of date`.
 
@@ -255,7 +251,7 @@ $wsApp = new RatchetComponentWrapper($yourRatchetComponent, $guard);
 - Middleware alias `'aiwaf'` (`AIWAF\Frameworks\Laravel\AiwafMiddleware`), passing authenticated user state, route methods, PHP 8 route attributes, and post-response timing/status directly into `AIWAF::beginRequest()` -> `protect()` -> `recordResponse()`.
 - Publishable config (`php artisan vendor:publish --tag=aiwaf-config` -> `config/aiwaf.php`).
 - Blade directive `@aiwafHoneypot` rendering `AIWAF\HoneypotChecker::renderField()`.
-- Artisan commands: `aiwaf:init`, `aiwaf:audit`, `aiwaf:diagnose`, `aiwaf:train`.
+- Artisan commands: `aiwaf:init` (`--check` verifies the deployed policy in CI), `aiwaf:audit`, `aiwaf:diagnose`, `aiwaf:train`.
 
 ```php
 // config/app.php or app/Http/Kernel.php (if not using auto-discovery)
