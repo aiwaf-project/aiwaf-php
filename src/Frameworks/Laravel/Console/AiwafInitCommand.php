@@ -4,10 +4,10 @@ namespace AIWAF\Frameworks\Laravel\Console;
 
 use AIWAF\Config;
 use AIWAF\Core\InjectionAnalysis;
+use AIWAF\Core\InputRecorder;
 use AIWAF\Core\InputSchema;
 use AIWAF\Core\InputSources;
 use AIWAF\Core\PathManifest;
-use AIWAF\Core\Paths;
 use AIWAF\Frameworks\Laravel\LiveRoutes;
 use Illuminate\Console\Command;
 
@@ -28,16 +28,49 @@ class AiwafInitCommand extends Command
         // The file the runtime loads, unless --output names another: a check of any other file
         // could pass while the app runs with a stale one.
         $out = (string) $this->option('output');
+        if ($out === '' && $this->input->hasParameterOption('--output', true)) {
+            // An empty --output (often an unset variable in CI) must not quietly check another file.
+            $this->error('--output is empty. Pass a manifest path, or leave out --output to use the one AIWAF loads at runtime.');
+            return 1;
+        }
+        $runtime = Config::toRuntimeConfig();
+        $base = $this->basePath();
         if ($out === '') {
-            if ($this->input->hasParameterOption('--output', true)) {
-                // An empty --output (often an unset variable in CI) must not quietly check another file.
-                $this->error('--output is empty. Pass a manifest path, or leave out --output to use the one AIWAF loads at runtime.');
+            $out = (string) $runtime->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH);
+        }
+        $out = self::manifestFile($out, $base);
+
+        $sources = [];
+        if (!(bool) $this->option('no-audit')) {
+            // A source that is set but doesn't load would quietly drop its fields from every
+            // schema, so stop before writing or comparing anything.
+            $paths = [];
+            $labels = [];
+            foreach (InputSources::SETTINGS as $kind => [$env, $key]) {
+                $path = trim((string) $runtime->get($key, ''));
+                // Name where the path was set: config/aiwaf.php may take it from elsewhere.
+                $labels[$kind] = $path !== '' ? 'aiwaf.' . $key . ' (' . $env . ' by default)' : $env;
+                if ($path === '') {
+                    $path = trim((string) getenv($env));
+                }
+                $paths[$kind] = $path !== '' ? self::manifestFile($path, $base) : null;
+            }
+            [$sources, $sourceErrors, $sourceWarnings] = InputSources::load($paths, $labels, InputRecorder::fromConfig($runtime, true));
+            foreach ($sourceWarnings as $warning) {
+                $this->warn($warning . '.');
+            }
+            if ($sourceErrors !== []) {
+                $this->error((bool) $this->option('check')
+                    ? 'An input source is set but can\'t be loaded, so there is no policy to compare ' . $out . ' with:'
+                    : 'An input source is set but can\'t be loaded, so ' . $out . ' was left as it is:');
+                foreach ($sourceErrors as $error) {
+                    $this->line('  ' . $error);
+                }
+                $this->line('Fix the file, or unset the setting to build without that source.');
                 return 1;
             }
-            $out = (string) Config::toRuntimeConfig()->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH);
         }
-        $out = self::manifestFile($out);
-        [$manifest, $gaps] = $this->buildPolicy();
+        [$manifest, $gaps] = $this->buildPolicy($sources);
         $errors = PathManifest::validateManifest($manifest);
 
         if ((bool) $this->option('check')) {
@@ -66,28 +99,37 @@ class AiwafInitCommand extends Command
         return 0;
     }
 
-    /**
-     * Where a relative manifest path is, found the way the runtime finds it (PathManifest::resolvePath:
-     * the current folder, then the project root), and for a file that doesn't exist yet, in the
-     * project root, where the runtime looks when its own folder (often public/) has none. Writing,
-     * checking and messages all use this one path.
-     */
-    private static function manifestFile(string $path): string
+    /** The application's base path, which the runtime resolves relative paths against; null without one. */
+    private function basePath(): ?string
     {
-        $resolved = PathManifest::resolvePath($path);
-        if (PathManifest::isAbsolutePath($path) || is_file($resolved)) {
-            return $resolved;
+        $app = $this->laravel;
+        return is_object($app) && method_exists($app, 'basePath') ? rtrim((string) $app->basePath(), '/\\') : null;
+    }
+
+    /**
+     * Where a relative path is. In a Laravel app, relative to its base path, as Config resolves it
+     * for HTTP requests too, whatever folder each process runs in. Without one, PathManifest::locate().
+     * Writing, checking and messages all use this one path.
+     */
+    private static function manifestFile(string $path, ?string $base): string
+    {
+        if (PathManifest::isAbsolutePath($path)) {
+            return $path;
         }
-        return Paths::projectRoot() . '/' . $path;
+        if ($base !== null) {
+            return $base . '/' . $path;
+        }
+        return PathManifest::locate($path);
     }
 
     /**
      * The policy init would write now, and where its input inference is incomplete (null when
      * the audit was skipped).
      *
+     * @param array<string, array<string, mixed>> $sources the loaded input sources
      * @return array{0: array<string, mixed>, 1: array<int, array{path: string, action: string, reason: string}>|null}
      */
-    private function buildPolicy(): array
+    private function buildPolicy(array $sources): array
     {
         $root = (string) $this->argument('path');
         $routes = InputSchema::discoverRoutes($root, 'laravel');
@@ -109,7 +151,6 @@ class AiwafInitCommand extends Command
         $ast = InjectionAnalysis::analyzePath($root, false);
         $routes = InputSchema::enrichRoutesWithAst($routes, $ast);
         $manifest = PathManifest::buildManifest('laravel', $routes, ['schema_version' => '1']);
-        $sources = InputSources::sourcesFromEnvironment();
         PathManifest::applyAuditReport($manifest, $ast, $sources);
         // Which external input sources shaped the schemas, so --check can tell a run with other
         // sources (another environment) from a code change. Left out when there are none, as in

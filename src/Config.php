@@ -27,7 +27,7 @@ class Config
      */
     private static function laravelConfig(): array
     {
-        if (!function_exists('config') || !function_exists('app') || !class_exists('Illuminate\\Foundation\\Application', false)) {
+        if (!function_exists('config') || self::laravelApp() === null) {
             return [];
         }
         try {
@@ -49,6 +49,74 @@ class Config
             }
         }
         return $values;
+    }
+
+    /**
+     * The Laravel (or Lumen) application's base path, or null outside one. Any container with a
+     * basePath(), as `aiwaf:init` uses, so both resolve relative paths the same way.
+     */
+    private static function laravelBasePath(): ?string
+    {
+        $app = self::laravelApp();
+        $base = $app !== null ? rtrim((string) $app->basePath(), '/\\') : '';
+        return $base !== '' ? $base : null;
+    }
+
+    /**
+     * The running Laravel or Lumen application: a container with a basePath(), as `aiwaf:init`
+     * expects, so the runtime reads the same config and resolves paths the same way.
+     *
+     * @return object|null
+     */
+    private static function laravelApp(): ?object
+    {
+        if (!function_exists('app') || !class_exists('Illuminate\\Container\\Container', false)) {
+            return null;
+        }
+        try {
+            $app = app();
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return $app instanceof \Illuminate\Container\Container && method_exists($app, 'basePath') ? $app : null;
+    }
+
+    /**
+     * Make the relative manifest, input-source, recorder and storage paths relative to $base.
+     * Artisan runs from the app root and PHP-FPM from public/, so a path left relative could name
+     * another file over HTTP (a stray copy under public/) than the one `aiwaf:init --check`
+     * verified, or keep blocks and policies apart from the ones Artisan commands manage.
+     *
+     * @internal
+     */
+    public static function anchorPaths(RuntimeConfig $config, string $base): void
+    {
+        $base = rtrim($base, '/\\');
+        // Storage too: under PHP-FPM a relative data folder would otherwise land in public/, apart
+        // from the one Artisan commands use (and served to anyone).
+        $keys = ['manifest_path', 'storage.data_dir', 'storage.db_path', 'rate_limiting.db_path'];
+        // storage.file_path's default is a marker for "no unified file", not a file.
+        $file = $config->get('storage.file_path');
+        if (is_string($file) && $file !== 'aiwaf_data.json') {
+            $keys[] = 'storage.file_path';
+        }
+        foreach (\AIWAF\Core\InputSources::SETTINGS as [, $key]) {
+            $keys[] = $key;
+        }
+        // AIWAF_RECORD_INPUTS is on, off or a file; only a file is a path.
+        $record = $config->get(\AIWAF\Core\InputRecorder::CONFIG_KEY);
+        if (is_string($record) && !\AIWAF\Core\InputRecorder::isOn($record) && !\AIWAF\Core\InputRecorder::isOff($record)) {
+            $keys[] = \AIWAF\Core\InputRecorder::CONFIG_KEY;
+        }
+        foreach ($keys as $key) {
+            $path = $config->get($key);
+            if ($key === 'manifest_path' && ($path === null || $path === '')) {
+                $path = \AIWAF\Core\PathManifest::DEFAULT_MANIFEST_PATH;
+            }
+            if (is_string($path) && $path !== '' && $path !== ':memory:' && !\AIWAF\Core\PathManifest::isAbsolutePath($path)) {
+                $config->set($key, $base . '/' . $path);
+            }
+        }
     }
 
     public static function toRuntimeConfig(): RuntimeConfig
@@ -84,6 +152,10 @@ class Config
             } else {
                 $config->set((string) $key, $value);
             }
+        }
+        $base = self::laravelBasePath();
+        if ($base !== null) {
+            self::anchorPaths($config, $base);
         }
         $profile = strtolower(trim((string) $config->get('profile', 'balanced')));
         if ($profile === '') {

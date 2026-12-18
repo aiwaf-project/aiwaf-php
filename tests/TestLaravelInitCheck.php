@@ -385,4 +385,346 @@ PHP;
         $this->assertStringContainsString("'manifest_path' => env('AIWAF_PATH_MANIFEST'),",
             (string) file_get_contents(__DIR__ . '/../src/Frameworks/Laravel/config/aiwaf.php'));
     }
+
+    public function testRelativePathsAreRelativeToTheAppBasePath(): void
+    {
+        // Artisan and PHP-FPM run in different folders; a stray copy under public/ must not be
+        // the file init writes or checks.
+        $base = $this->dir;
+        $app = $this->app();
+        $withBase = new class ($app, $base) extends \Illuminate\Container\Container {
+            private string $base;
+            public function __construct(\Illuminate\Container\Container $from, string $base)
+            {
+                $this->base = $base;
+                $this->instance('router', $from->make('router'));
+            }
+            public function basePath($path = '') { return $this->base . ($path !== '' ? '/' . $path : ''); }
+            public function runningUnitTests() { return true; }
+            public function runningInConsole() { return true; }
+        };
+        mkdir($this->dir . '/public');
+        file_put_contents($this->dir . '/public/policy.json', '{"routes": {"/stale": {}}}');
+        $cwd = (string) getcwd();
+        chdir($this->dir . '/public');
+        try {
+            [$code, $out] = $this->init(['--output' => 'policy.json'], $withBase);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('to ' . $base . '/policy.json', $out);
+            $this->assertSame('{"routes": {"/stale": {}}}', file_get_contents($this->dir . '/public/policy.json'));
+            [$code, $out] = $this->init(['--check' => true, '--output' => 'policy.json'], $withBase);
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('The route policy at ' . $base . '/policy.json matches', $out);
+        } finally {
+            chdir($cwd);
+        }
+
+        $config = new \AIWAF\Core\RuntimeConfig(['input_sources' => ['openapi_path' => 'specs/api.json', 'declared_path' => '/abs/declared.json']], null, false);
+        \AIWAF\Config::anchorPaths($config, '/srv/app/');
+        $this->assertSame('/srv/app/' . PathManifest::DEFAULT_MANIFEST_PATH, $config->get('manifest_path'));
+        $this->assertSame('/srv/app/specs/api.json', $config->get('input_sources.openapi_path'));
+        $this->assertSame('/abs/declared.json', $config->get('input_sources.declared_path'));
+        $this->assertNull($config->get('input_sources.recorded_path'));
+    }
+
+    public function testAConfiguredSourceThatDoesNotLoadStopsInit(): void
+    {
+        $this->assertSame(0, $this->init()[0]);
+        $before = (string) file_get_contents($this->dir . '/paths.json');
+        $previous = getenv('AIWAF_OPENAPI_PATH');
+        putenv('AIWAF_OPENAPI_PATH=' . $this->dir . '/missing-openapi.json');
+        try {
+            $this->controller(str_replace("return \$request->input('qty');", "return \$request->input('coupon');", self::CONTROLLER));
+            [$code, $out] = $this->init();
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString("An input source is set but can't be loaded, so " . $this->dir . '/paths.json was left as it is:', $out);
+            $this->assertStringContainsString('AIWAF_OPENAPI_PATH is ' . $this->dir . '/missing-openapi.json, but there is no file there', $out);
+            $this->assertSame($before, file_get_contents($this->dir . '/paths.json'));
+            [$code, $out] = $this->init(['--check' => true]);
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString('so there is no policy to compare', $out);
+            // Without the audit, sources aren't used, so they can't block it.
+            $this->assertSame(0, $this->init(['--no-audit' => true])[0]);
+
+            putenv('AIWAF_OPENAPI_PATH=' . $this->dir . '/paths.json');
+            $this->init();
+            [$code, $out] = $this->init();
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString('it is not an OpenAPI JSON document (with a "paths" object)', $out);
+        } finally {
+            putenv($previous === false ? 'AIWAF_OPENAPI_PATH' : 'AIWAF_OPENAPI_PATH=' . $previous);
+        }
+    }
+
+    public function testSourceErrorsOnlyForConfiguredSources(): void
+    {
+        $vars = ['AIWAF_OPENAPI_PATH', 'AIWAF_RECORDED_INPUTS_PATH', 'AIWAF_DECLARED_INPUTS_PATH', 'AIWAF_RECORD_INPUTS', 'AIWAF_RESOURCE_DIR'];
+        $previous = [];
+        foreach ($vars as $var) {
+            $previous[$var] = getenv($var);
+            putenv($var);
+        }
+        try {
+            // The recorder's default file not existing yet is normal.
+            putenv('AIWAF_RESOURCE_DIR=' . $this->dir . '/runtime');
+            $this->assertSame([[], [], []], \AIWAF\Core\InputSources::load());
+
+            file_put_contents($this->dir . '/declared.json', '{not json');
+            file_put_contents($this->dir . '/recorded.jsonl', "{\"path\": \"/a\", \"query\": {\"x\": \"1\"}}\n");
+            file_put_contents($this->dir . '/openapi.json', '{"paths": {"/b": {"get": {"parameters": [{"name": "q", "in": "query"}]}}}}');
+            [$sources, $errors] = \AIWAF\Core\InputSources::load([
+                'openapi' => $this->dir . '/openapi.json',
+                'recorded' => $this->dir . '/recorded.jsonl',
+                'declared' => $this->dir . '/declared.json',
+            ]);
+            $this->assertSame(['AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not declared inputs (JSON mapping route paths to their inputs)'], $errors);
+            $this->assertSame(['openapi', 'recorded'], array_keys($sources));
+
+            // The recorded file is where the recorder writes, so it may not exist yet: a warning.
+            putenv('AIWAF_RECORDED_INPUTS_PATH=' . $this->dir . '/nope.jsonl');
+            $this->assertSame([[], [], ['AIWAF_RECORDED_INPUTS_PATH is ' . $this->dir . '/nope.jsonl, but nothing has been recorded there yet, so no recorded inputs were used']],
+                \AIWAF\Core\InputSources::load());
+            $this->assertSame([], \AIWAF\Core\InputSources::sourcesFromEnvironment());
+
+            // A cut-off line is skipped with a warning; a file with no JSON line at all is an error.
+            file_put_contents($this->dir . '/nope.jsonl', "{\"path\": \"/a\", \"query\": {\"x\": \"1\"}}\n{\"path\": \"/b\", \"qu\n");
+            [$sources, $errors, $warnings] = \AIWAF\Core\InputSources::load();
+            $this->assertSame([], $errors);
+            $this->assertSame(['AIWAF_RECORDED_INPUTS_PATH is ' . $this->dir . "/nope.jsonl, but 1 of its 2 entries aren't recorded inputs and were skipped"], $warnings);
+            $this->assertSame(['/a'], array_keys($sources['recorded']));
+            file_put_contents($this->dir . '/nope.jsonl', "not json\n");
+            $this->assertSame(['AIWAF_RECORDED_INPUTS_PATH is ' . $this->dir . '/nope.jsonl, but it has no recorded inputs (JSON or JSON lines with a "path" or "route")'], \AIWAF\Core\InputSources::load()[1]);
+
+            putenv('AIWAF_RECORDED_INPUTS_PATH');
+            // Valid JSON of another kind isn't taken as an empty source: an OpenAPI document given
+            // as recorded or declared inputs, or "routes" that isn't a map.
+            file_put_contents($this->dir . '/other.json', '{"openapi": "3.0.0", "paths": {"/a": {"get": {}}}}');
+            $this->assertCount(1, \AIWAF\Core\InputSources::load(['recorded' => $this->dir . '/other.json'])[1]);
+            $this->assertCount(1, \AIWAF\Core\InputSources::load(['declared' => $this->dir . '/other.json'])[1]);
+            file_put_contents($this->dir . '/other.json', '{"routes": "x"}');
+            $this->assertCount(1, \AIWAF\Core\InputSources::load(['declared' => $this->dir . '/other.json'])[1]);
+            file_put_contents($this->dir . '/other.json', '{"routes": {"/a": {"inputs": {"q": "text"}}}}');
+            $this->assertSame([], \AIWAF\Core\InputSources::load(['declared' => $this->dir . '/other.json'])[1]);
+            file_put_contents($this->dir . '/other.json', '{}');
+            $this->assertSame([], \AIWAF\Core\InputSources::load(['declared' => $this->dir . '/other.json'])[1]);
+
+            putenv('AIWAF_RECORDED_INPUTS_PATH');
+            // Messages name where the path was set.
+            $this->assertSame(['aiwaf.input_sources.openapi_path is /nowhere/api.json, but there is no file there'],
+                \AIWAF\Core\InputSources::load(['openapi' => '/nowhere/api.json'], ['openapi' => 'aiwaf.input_sources.openapi_path'])[1]);
+
+            // Relative paths are relative to the project root, wherever the command runs, and the
+            // recorder writes where init reads.
+            $name = '.aiwaf_test_' . bin2hex(random_bytes(4)) . '.json';
+            $inRoot = \AIWAF\Core\Paths::projectRoot() . '/' . $name;
+            file_put_contents($inRoot, '{"paths": {}}');
+            $cwd = (string) getcwd();
+            chdir($this->dir);
+            try {
+                [$sources, $errors] = \AIWAF\Core\InputSources::load(['openapi' => $name]);
+                $this->assertSame([], $errors);
+                $this->assertSame([], $sources['openapi']);
+                // When only the current folder has the file (aiwaf run against another project, or
+                // installed globally), that one is read.
+                $onlyHere = '.aiwaf_test_' . bin2hex(random_bytes(4)) . '.json';
+                file_put_contents($this->dir . '/' . $onlyHere, '{"paths": {}}');
+                $this->assertSame([], \AIWAF\Core\InputSources::load(['openapi' => $onlyHere])[1]);
+                putenv('AIWAF_RECORD_INPUTS=1');
+                putenv('AIWAF_RECORDED_INPUTS_PATH=storage/observed.jsonl');
+                $this->assertSame(\AIWAF\Core\Paths::projectRoot() . '/storage/observed.jsonl', \AIWAF\Core\InputRecorder::destination());
+                putenv('AIWAF_RECORD_INPUTS=rel/observed.jsonl');
+                $this->assertSame(\AIWAF\Core\Paths::projectRoot() . '/rel/observed.jsonl', \AIWAF\Core\InputRecorder::destination());
+            } finally {
+                chdir($cwd);
+                unlink($inRoot);
+                putenv('AIWAF_RECORD_INPUTS');
+                putenv('AIWAF_RECORDED_INPUTS_PATH');
+            }
+
+            // The CLI's init stops too, without writing.
+            putenv('AIWAF_RECORDED_INPUTS_PATH');
+            putenv('AIWAF_DECLARED_INPUTS_PATH=' . $this->dir . '/declared.json');
+            mkdir($this->dir . '/routes');
+            file_put_contents($this->dir . '/routes/web.php', "<?php\nRoute::get('/hello', fn() => 'hi');\n");
+            exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg((string) realpath(__DIR__ . '/../bin/aiwaf'))
+                . ' init --no-native --source ' . escapeshellarg($this->dir) . ' --output ' . escapeshellarg($this->dir . '/cli.json') . ' 2>&1', $lines, $code);
+            $this->assertSame(1, $code, implode("\n", $lines));
+            $this->assertStringContainsString('AIWAF_DECLARED_INPUTS_PATH is ' . $this->dir . '/declared.json, but it is not declared inputs (JSON mapping route paths to their inputs)', implode("\n", $lines));
+            $this->assertFileDoesNotExist($this->dir . '/cli.json');
+        } finally {
+            foreach ($previous as $var => $value) {
+                putenv($value === false ? $var : $var . '=' . $value);
+            }
+        }
+    }
+
+    public function testInitWarnsButBuildsWhenNothingWasRecordedYet(): void
+    {
+        $previous = getenv('AIWAF_RECORDED_INPUTS_PATH');
+        putenv('AIWAF_RECORDED_INPUTS_PATH=' . $this->dir . '/observed.jsonl');
+        try {
+            [$code, $out] = $this->init();
+            $this->assertSame(0, $code, $out);
+            $this->assertStringContainsString('nothing has been recorded there yet', $out);
+            [$code, $out] = $this->init(['--check' => true]);
+            $this->assertSame(0, $code, $out);
+        } finally {
+            putenv($previous === false ? 'AIWAF_RECORDED_INPUTS_PATH' : 'AIWAF_RECORDED_INPUTS_PATH=' . $previous);
+        }
+    }
+
+    public function testAStrayCopyInTheCurrentFolderDoesNotWin(): void
+    {
+        // Outside Laravel, the runtime looks in the project root before its own folder (public/).
+        $name = '.aiwaf_test_' . bin2hex(random_bytes(4)) . '.json';
+        $inRoot = \AIWAF\Core\Paths::projectRoot() . '/' . $name;
+        file_put_contents($inRoot, '{}');
+        file_put_contents($this->dir . '/' . $name, '{}');
+        $cwd = (string) getcwd();
+        chdir($this->dir);
+        try {
+            $this->assertSame($inRoot, PathManifest::resolvePath($name));
+            unlink($inRoot);
+            $this->assertSame($name, PathManifest::resolvePath($name));
+        } finally {
+            chdir($cwd);
+            @unlink($inRoot);
+        }
+    }
+
+    public function testTheCliReadsAndWritesTheFileTheRuntimeLoads(): void
+    {
+        $name = '.aiwaf_test_' . bin2hex(random_bytes(4)) . '.json';
+        $inRoot = \AIWAF\Core\Paths::projectRoot() . '/' . $name;
+        $cwd = (string) getcwd();
+        $bin = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg((string) realpath(__DIR__ . '/../bin/aiwaf'));
+        mkdir($this->dir . '/routes');
+        file_put_contents($this->dir . '/routes/web.php', "<?php\nRoute::get('/hello', fn() => 'hi');\n");
+        chdir($this->dir);
+        try {
+            // locate(): the root's file, else the current folder's, else a new one in the root.
+            $this->assertSame($inRoot, PathManifest::locate($name));
+            file_put_contents($name, '{}');
+            $this->assertSame($name, PathManifest::locate($name));
+            unlink($name);
+
+            // init, run from another folder, writes a relative --output where the runtime looks.
+            exec($bin . ' init --no-native --no-audit --source ' . escapeshellarg($this->dir) . ' --output ' . escapeshellarg($name) . ' 2>&1', $lines, $code);
+            $this->assertSame(0, $code, implode("\n", $lines));
+            $this->assertFileExists($inRoot);
+            $this->assertFileDoesNotExist($this->dir . '/' . $name);
+
+            // audit --manifest updates that same file, not a copy in the current folder.
+            file_put_contents($name, '{"routes": {}}');
+            $before = (string) file_get_contents($inRoot);
+            exec($bin . ' audit ' . escapeshellarg($this->dir) . ' --manifest ' . escapeshellarg($name) . ' 2>&1', $lines, $code);
+            $this->assertSame('{"routes": {}}', file_get_contents($this->dir . '/' . $name), implode("\n", $lines));
+            $this->assertNotSame('', $before);
+        } finally {
+            chdir($cwd);
+            @unlink($inRoot);
+        }
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testStoragePathsAndAnyContainerWithABasePathAreAnchored(): void
+    {
+        // Lumen's application is a container with basePath(), not Laravel's Foundation one.
+        $app = new class extends \Illuminate\Container\Container {
+            public function basePath($path = '')
+            {
+                return '/srv/lumen' . ($path !== '' ? '/' . $path : '');
+            }
+        };
+        \Illuminate\Container\Container::setInstance($app);
+        $app->instance('config', new \Illuminate\Config\Repository(['aiwaf' => [
+            'storage' => ['data_dir' => 'aiwaf_data', 'db_path' => 'state/waf.sqlite', 'file_path' => 'aiwaf_data.json'],
+            'rate_limiting' => ['db_path' => ':memory:'],
+        ]]));
+        putenv('AIWAF_PATH_MANIFEST');
+        $config = \AIWAF\Config::toRuntimeConfig();
+        $this->assertSame('/srv/lumen/' . PathManifest::DEFAULT_MANIFEST_PATH, $config->get('manifest_path'));
+        $this->assertSame('/srv/lumen/aiwaf_data', $config->get('storage.data_dir'));
+        // An in-memory database and the "no unified file" default are not paths.
+        $this->assertSame('/srv/lumen/state/waf.sqlite', $config->get('storage.db_path'));
+        $this->assertSame(':memory:', $config->get('rate_limiting.db_path'));
+        $this->assertSame('aiwaf_data.json', $config->get('storage.file_path'));
+        $app->instance('config', new \Illuminate\Config\Repository(['aiwaf' => ['storage' => ['file_path' => 'state/waf.json']]]));
+        $this->assertSame('/srv/lumen/state/waf.json', \AIWAF\Config::toRuntimeConfig()->get('storage.file_path'));
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testInsideLaravelTheRuntimeAnchorsPathsToTheBasePath(): void
+    {
+        // A real Laravel application, booted far enough for app() and config() to answer.
+        $app = new \Illuminate\Foundation\Application('/srv/app');
+        $app->instance('config', new \Illuminate\Config\Repository(['aiwaf' => []]));
+        putenv('AIWAF_PATH_MANIFEST=policies/routes.json');
+        putenv('AIWAF_DECLARED_INPUTS_PATH');
+        $config = \AIWAF\Config::toRuntimeConfig();
+        $this->assertSame('/srv/app/policies/routes.json', $config->get('manifest_path'));
+        putenv('AIWAF_PATH_MANIFEST=/abs/routes.json');
+        $this->assertSame('/abs/routes.json', \AIWAF\Config::toRuntimeConfig()->get('manifest_path'));
+        putenv('AIWAF_PATH_MANIFEST');
+        $this->assertSame('/srv/app/' . PathManifest::DEFAULT_MANIFEST_PATH, \AIWAF\Config::toRuntimeConfig()->get('manifest_path'));
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testWithACachedConfigTheRecorderWritesWhereInitReads(): void
+    {
+        // A cached config: the settings are in config('aiwaf'), and .env isn't loaded, so the
+        // environment has none of them.
+        foreach (['AIWAF_RECORD_INPUTS', 'AIWAF_RECORDED_INPUTS_PATH', 'AIWAF_OPENAPI_PATH', 'AIWAF_DECLARED_INPUTS_PATH', 'AIWAF_PATH_MANIFEST'] as $var) {
+            putenv($var);
+        }
+        putenv('AIWAF_RESOURCE_DIR=' . $this->dir . '/runtime');
+        $GLOBALS['aiwaf_test_config'] = [
+            'input_sources' => ['record' => true, 'recorded_path' => 'storage/observed.jsonl'],
+            'logging_middleware' => ['enabled' => false],
+            'storage' => ['backend' => 'file', 'data_dir' => $this->dir . '/runtime'],
+        ];
+        $app = new \Illuminate\Foundation\Application($this->dir);
+        $setConfig = static function () use ($app): void {
+            $app->instance('config', new \Illuminate\Config\Repository(['aiwaf' => $GLOBALS['aiwaf_test_config']]));
+        };
+        $setConfig();
+
+        $runtime = \AIWAF\Config::toRuntimeConfig();
+        $expected = $this->dir . '/storage/observed.jsonl';
+        $this->assertSame($expected, \AIWAF\Core\InputRecorder::fromConfig($runtime));
+
+        // A clean request is recorded there by the runtime...
+        $_SERVER['REQUEST_METHOD'] = 'GET';
+        $_SERVER['REQUEST_URI'] = '/orders?page=2';
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+        $_GET = ['page' => '2'];
+        \AIWAF\AIWAF::beginRequest(['runtime_config' => $runtime, 'path' => '/orders', 'method' => 'GET']);
+        \AIWAF\AIWAF::recordResponse(200, 0.01, '203.0.113.9', '/orders');
+        $this->assertFileExists($expected);
+        $this->assertStringContainsString('"path":"/orders"', (string) file_get_contents($expected));
+
+        // ...and init reads that file, as the recorder's own when no recorded path is set too.
+        [$sources, $errors] = \AIWAF\Core\InputSources::load(['recorded' => (string) $runtime->get('input_sources.recorded_path')]);
+        $this->assertSame([], $errors);
+        $this->assertSame('int', $sources['recorded']['/orders']['inputs']['page'] ?? null);
+
+        $GLOBALS['aiwaf_test_config']['input_sources'] = ['record' => 'logs/inputs.jsonl'];
+        $setConfig();
+        $runtime = \AIWAF\Config::toRuntimeConfig();
+        $this->assertSame($this->dir . '/logs/inputs.jsonl', \AIWAF\Core\InputRecorder::fromConfig($runtime));
+        $GLOBALS['aiwaf_test_config']['input_sources'] = ['record' => false];
+        $setConfig();
+        $runtime = \AIWAF\Config::toRuntimeConfig();
+        $this->assertNull(\AIWAF\Core\InputRecorder::fromConfig($runtime));
+        $this->assertSame($this->dir . '/runtime/observed_inputs.jsonl', \AIWAF\Core\InputRecorder::fromConfig($runtime, true));
+    }
 }

@@ -9,7 +9,9 @@ service. Check that your use fits before you upgrade.
 
 Requires PHP 8.3 or later (was documented as 7.4): only PHP branches that still get security
 fixes are supported. PHP 8.0 and 8.1 no longer get them, and 8.2 stops on 31 December 2026.
-Runtime dependency: `nikic/php-parser`.
+Runtime dependency: `nikic/php-parser`. The Laravel integration is tested against Laravel 13
+(`laravel/framework` in the development dependencies, replacing the separate `illuminate/*` 11
+packages, which no longer get security fixes), including tests that boot a real application.
 
 ### Protection
 
@@ -43,11 +45,31 @@ Runtime dependency: `nikic/php-parser`.
   actions in `vendor/` or outside the analyzed path, `$request->all()`) as not verified.
   `init` and `--check` default to the manifest the runtime loads (`AIWAF_PATH_MANIFEST` or
   `aiwaf.manifest_path`) rather than always `.aiwaf/paths.json`, so CI checks the file the app
-  uses; `--output` still names another file, and an empty `--output` is an error. A relative
-  path is found as the runtime finds it (the current folder, then the project root), and a new
-  file goes in the project root. A path `init` can't write gives an error rather than a stack
-  trace. The Laravel config gains `manifest_path` (from `AIWAF_PATH_MANIFEST`), so the setting
-  survives `config:cache`. The manifest records which external input sources (OpenAPI,
+  uses; `--output` still names another file, and an empty `--output` is an error. In Laravel,
+  relative manifest and input-source paths are relative to the app's base path, at runtime as
+  in Artisan, so HTTP requests running from `public/` can't load another copy than CI checked;
+  elsewhere a relative path is found in the project root, then the current folder, and a new
+  file goes in the project root (`vendor/bin/aiwaf init` and `audit --manifest` too, which read
+  and write that one file). A path `init` can't write gives an error rather than a stack trace. The Laravel config gains
+  `manifest_path` and `input_sources.openapi_path`, `recorded_path`, `declared_path` and
+  `record` (from `AIWAF_PATH_MANIFEST`, `AIWAF_OPENAPI_PATH`, `AIWAF_RECORDED_INPUTS_PATH`,
+  `AIWAF_DECLARED_INPUTS_PATH` and `AIWAF_RECORD_INPUTS`), so they survive `config:cache`; the
+  live recorder reads its settings from the runtime config (new `InputRecorder::fromConfig()`),
+  so with a cached config it still records to the file `init` reads. `init` (Laravel and
+  `vendor/bin/aiwaf`), `--check` and `audit --manifest` now fail, leaving the policy as it is,
+  when one of those sources is set but missing, unreadable or not the expected JSON, instead of
+  building schemas without it. The recorded file is also where the recorder writes, so its
+  absence (nothing recorded yet) and lines that aren't JSON (a cut-off write) are warnings; a
+  file with no record in it (JSON with a `path` or `route`) is an error, as is a declared-inputs
+  file that maps no route to its inputs. New `InputSources::load()` returns the sources, errors and
+  warnings. Relative source paths, and the recorder's own path, are relative to the project
+  root, falling back to the current folder when only it has the file, and outside Laravel a
+  relative manifest path is looked up in the project root before the current folder, so a stray
+  copy under `public/` no longer wins. In Laravel, relative storage paths (`storage.data_dir`,
+  `storage.db_path` and a set `storage.file_path`) are relative to the base path too, so HTTP
+  requests no longer keep their own `aiwaf_data/` under `public/`: move any data from
+  `public/aiwaf_data` to the app root. A set source that isn't valid is no longer recorded in the manifest's `input_sources`,
+  so a policy built with one reports different input sources on `--check`: rebuild it. The manifest records which external input sources (OpenAPI,
   recorded, declared) shaped it, and `--check` names a difference in them as a likely cause. The audit report gains `analyzed`,
   every function and method it read. `aiwaf:init` itself now validates the policy before
   writing it and leaves the existing file alone when it finds no routes or the result has

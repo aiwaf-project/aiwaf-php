@@ -17,17 +17,53 @@ final class InputRecorder
 
     private const IGNORED_FIELDS = ['_token', 'csrfmiddlewaretoken', 'csrf_token'];
 
-    public static function destination(?string $value = null): ?string
+    /** Laravel's config key for AIWAF_RECORD_INPUTS. */
+    public const CONFIG_KEY = 'input_sources.record';
+
+    /**
+     * Where recorded inputs go, or null when recording is off. $value is the AIWAF_RECORD_INPUTS
+     * setting (on, off or a file) and $override the AIWAF_RECORDED_INPUTS_PATH one; each is read
+     * from its environment variable when null.
+     */
+    public static function destination(?string $value = null, ?string $override = null): ?string
     {
         $raw = $value !== null ? trim($value) : trim((string) (getenv(self::ENVIRONMENT) ?: ''));
-        if ($raw === '' || in_array(strtolower($raw), ['0', 'false', 'no', 'off'], true)) {
+        if ($raw === '' || self::isOff($raw)) {
             return null;
         }
-        if (in_array(strtolower($raw), ['1', 'true', 'yes', 'on'], true)) {
-            $override = trim((string) (getenv('AIWAF_RECORDED_INPUTS_PATH') ?: ''));
-            return $override !== '' ? $override : Paths::resource(self::DEFAULT_FILE);
+        // A relative path is relative to the project root, as init reads it: under PHP-FPM the
+        // current folder is usually public/, so it would otherwise be another file.
+        if (self::isOn($raw)) {
+            $override = trim($override ?? (string) (getenv('AIWAF_RECORDED_INPUTS_PATH') ?: ''));
+            return $override !== '' ? InputSources::fromProjectRoot($override) : Paths::resource(self::DEFAULT_FILE);
         }
-        return $raw;
+        return InputSources::fromProjectRoot($raw);
+    }
+
+    /**
+     * destination() from the runtime config, which in Laravel holds config('aiwaf.input_sources')
+     * (with paths already relative to the base path), so a cached config, which stops Laravel
+     * loading .env, still records where `aiwaf:init` reads. A setting the config doesn't hold
+     * falls back to its environment variable.
+     */
+    public static function fromConfig(RuntimeConfig $config, bool $whenOff = false): ?string
+    {
+        $value = trim((string) $config->get(self::CONFIG_KEY, ''));
+        $override = trim((string) $config->get(InputSources::SETTINGS['recorded'][1], ''));
+        $value = $value !== '' ? $value : null;
+        $override = $override !== '' ? $override : null;
+        // $whenOff: the file recording would use if it were on (init reads it even then).
+        return self::destination($whenOff && (self::destination($value, $override) === null) ? '1' : $value, $override);
+    }
+
+    public static function isOn(string $value): bool
+    {
+        return in_array(strtolower(trim($value)), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    public static function isOff(string $value): bool
+    {
+        return in_array(strtolower(trim($value)), ['0', 'false', 'no', 'off'], true);
     }
 
     /**

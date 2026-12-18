@@ -551,17 +551,31 @@ class PathManifest
     }
 
     /**
-     * A relative path is looked up in the current folder, then in the project root. `init` runs
-     * from the project root, while web requests usually run from public/, so a relative path
-     * written by `init` would otherwise never be found.
+     * A relative path is looked up in the project root, then in the current folder. `init` runs
+     * from the project root, while web requests usually run from public/: looking there first
+     * would let a stray copy under public/ win over the policy `init` wrote and checked.
      */
     public static function resolvePath(string $manifestPath): string
     {
-        if (self::isAbsolutePath($manifestPath) || is_file($manifestPath)) {
+        if (self::isAbsolutePath($manifestPath)) {
             return $manifestPath;
         }
         $fromRoot = Paths::projectRoot() . '/' . $manifestPath;
         return is_file($fromRoot) ? $fromRoot : $manifestPath;
+    }
+
+    /**
+     * The one file a relative path names, for reading and writing alike: the file resolvePath()
+     * finds (the project root, then the current folder), or, when there is none yet, the project
+     * root, where the runtime looks first. Absolute paths are kept.
+     */
+    public static function locate(string $path): string
+    {
+        if (self::isAbsolutePath($path)) {
+            return $path;
+        }
+        $resolved = self::resolvePath($path);
+        return is_file($resolved) ? $resolved : Paths::projectRoot() . '/' . $path;
     }
 
     /** '' counts as absolute: there is nothing to look up. */

@@ -179,16 +179,14 @@ PHP . "\n" . $body . "\necho 'ALLOWED';\n");
     public function testLaravelConfigFileIsRead(): void
     {
         $stub = <<<'PHP'
-namespace Illuminate\Foundation { class Application {} }
 namespace {
-    function app() { return null; }
-    function config($key = null) {
-        return $key === 'aiwaf' ? [
-            'rate_limiting' => ['max_requests' => 20, 'backend' => 'db', 'db_path' => ''],
-            'exempt_paths' => ['/only-this'],
-            'profile' => null,
-        ] : null;
-    }
+    // A real Laravel application with config('aiwaf') set.
+    $app = new \Illuminate\Foundation\Application(sys_get_temp_dir());
+    $app->instance('config', new \Illuminate\Config\Repository(['aiwaf' => [
+        'rate_limiting' => ['max_requests' => 20, 'backend' => 'db', 'db_path' => ''],
+        'exempt_paths' => ['/only-this'],
+        'profile' => null,
+    ]]));
     $config = \AIWAF\Config::toRuntimeConfig();
     echo json_encode([
         'max' => $config->get('rate_limiting.max_requests'),
@@ -199,7 +197,7 @@ namespace {
     ]), "\n";
 }
 PHP;
-        // The stub needs braced namespaces, so it goes in its own file that the child requires.
+        // The child requires it from its own file.
         $stubFile = $this->tmpDir . '/laravel_stub.php';
         file_put_contents($stubFile, "<?php\n" . $stub);
         $output = $this->runChild('require ' . var_export($stubFile, true) . ';');

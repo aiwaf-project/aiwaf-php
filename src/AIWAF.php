@@ -609,8 +609,11 @@ class AIWAF
 
         // Learn inputs only from clean requests: anything a rule flagged (and monitor let through) could
         // teach the manifest attacker-chosen field names.
-        if ($statusCode < 400 && empty($ctx['flagged']) && \AIWAF\Core\InputRecorder::destination() !== null) {
-            \AIWAF\Core\InputRecorder::recordFromGlobals($reqPath, $reqMethod);
+        // The settings come from the runtime config, which in Laravel includes config('aiwaf'), so a
+        // cached config records where `aiwaf:init` reads.
+        $recordTo = \AIWAF\Core\InputRecorder::fromConfig($runtimeConfig);
+        if ($statusCode < 400 && empty($ctx['flagged']) && $recordTo !== null) {
+            \AIWAF\Core\InputRecorder::recordFromGlobals($reqPath, $reqMethod, $recordTo);
         }
 
         if (self::shouldApplyMiddlewareForPath($reqPath, 'logging_middleware', $runtimeConfig)) {

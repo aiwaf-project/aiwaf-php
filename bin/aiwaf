@@ -158,12 +158,22 @@ switch ($command) {
 
             $manifestCounts = null;
             if ($manifestPath !== null) {
+                // Read and write the same file, the one the runtime loads.
+                $manifestPath = PathManifest::locate($manifestPath);
                 $manifest = PathManifest::loadManifest($manifestPath);
                 if ($manifest === null) {
                     fwrite(STDERR, "Manifest not found: $manifestPath\n");
                     exit(2);
                 }
-                $manifestCounts = PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+                [$sources, $sourceErrors, $sourceWarnings] = InputSources::load();
+                foreach ($sourceWarnings as $warning) {
+                    fwrite(STDERR, "Warning: $warning.\n");
+                }
+                if ($sourceErrors !== []) {
+                    fwrite(STDERR, "An input source is set but can't be loaded, so $manifestPath was left as it is:\n  " . implode("\n  ", $sourceErrors) . "\n");
+                    exit(2);
+                }
+                $manifestCounts = PathManifest::applyAuditReport($manifest, $report, $sources);
                 PathManifest::writeManifest($manifest, $manifestPath);
             }
         } catch (\Throwable $e) {
@@ -205,7 +215,9 @@ switch ($command) {
         $initRun = TelemetryHook::beginInitRun('init');
         $framework = (string) ($globalFlags['framework'] ?? 'auto');
         $source = (string) ($globalFlags['source'] ?? ($subPositional[0] ?? '.'));
-        $output = (string) ($globalFlags['output'] ?? PathManifest::DEFAULT_MANIFEST_PATH);
+        // A relative path is written where the runtime looks for it (PathManifest::resolvePath):
+        // the project root, unless only the current folder already has the file.
+        $output = PathManifest::locate((string) ($globalFlags['output'] ?? PathManifest::DEFAULT_MANIFEST_PATH));
         $noAudit = !empty($globalFlags['no-audit']);
         $noNative = !empty($globalFlags['no-native']);
 
@@ -234,7 +246,16 @@ switch ($command) {
                 $report = InjectionAnalysis::analyzePath($source, false);
                 $routes = InputSchema::enrichRoutesWithAst($routes, $report);
                 $manifest = PathManifest::buildManifest($resolvedFw, $routes);
-                PathManifest::applyAuditReport($manifest, $report, InputSources::sourcesFromEnvironment());
+                [$sources, $sourceErrors, $sourceWarnings] = InputSources::load();
+                foreach ($sourceWarnings as $warning) {
+                    fwrite(STDERR, "Warning: $warning.\n");
+                }
+                if ($sourceErrors !== []) {
+                    $initRun->finish(false);
+                    fwrite(STDERR, "An input source is set but can't be loaded, so $output was left as it is:\n  " . implode("\n  ", $sourceErrors) . "\n");
+                    exit(1);
+                }
+                PathManifest::applyAuditReport($manifest, $report, $sources);
             }
             $initRun->manifest = $manifest;
             $initRun->stage = TelemetryHook::STAGE_WRITE;

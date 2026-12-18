@@ -10,34 +10,120 @@ namespace AIWAF\Core;
  */
 final class InputSources
 {
+    /** Each source's setting: the environment variable, and its key under Laravel's config('aiwaf'). */
+    public const SETTINGS = [
+        'openapi' => ['AIWAF_OPENAPI_PATH', 'input_sources.openapi_path'],
+        'recorded' => ['AIWAF_RECORDED_INPUTS_PATH', 'input_sources.recorded_path'],
+        'declared' => ['AIWAF_DECLARED_INPUTS_PATH', 'input_sources.declared_path'],
+    ];
+
     /**
+     * The sources that load; a configured one that doesn't is left out. Use load() to hear about it.
+     *
      * @return array<string, array<string, mixed>>
      */
     public static function sourcesFromEnvironment(): array
     {
+        return self::load()[0];
+    }
+
+    /**
+     * The sources, an error for each one that was set but can't be loaded (a missing or
+     * unreadable file, or one that isn't the expected JSON), so init can refuse to build a policy
+     * that silently lacks it, and warnings that don't stop it.
+     *
+     * $paths names a source's file by kind ('openapi', 'recorded', 'declared'), as Laravel's
+     * config does; a kind not given is read from its environment variable. $labels names where a
+     * path was set, for messages (default: the environment variable). A relative path is relative
+     * to the project root, wherever the command runs.
+     *
+     * The recorded file is also where the recorder writes (AIWAF_RECORD_INPUTS), so it may not
+     * exist yet: that is a warning, as are lines in it that aren't JSON, unless none is. Without
+     * a setting, the recorder's own file is read when it's there.
+     *
+     * $recorderFile is the recorder's own file to read when no recorded path is set, as
+     * InputRecorder::fromConfig($config, true) gives it; default: from the environment.
+     *
+     * @param array<string, string|null> $paths
+     * @param array<string, string> $labels
+     * @return array{0: array<string, array<string, mixed>>, 1: array<int, string>, 2: array<int, string>}
+     */
+    public static function load(array $paths = [], array $labels = [], ?string $recorderFile = null): array
+    {
         $sources = [];
-        $openApi = getenv('AIWAF_OPENAPI_PATH');
-        if ($openApi !== false && trim($openApi) !== '' && is_file($openApi)) {
-            $sources['openapi'] = self::loadOpenApi($openApi);
-        }
-        // Read the file the recorder writes: AIWAF_RECORDED_INPUTS_PATH, a path in
-        // AIWAF_RECORD_INPUTS, or the default in the runtime folder.
-        $recorded = getenv('AIWAF_RECORDED_INPUTS_PATH');
-        if ($recorded === false || trim($recorded) === '') {
-            $recorded = InputRecorder::destination('1');
-            $setting = InputRecorder::destination();
-            if ($setting !== null) {
-                $recorded = $setting;
+        $errors = [];
+        $warnings = [];
+        foreach (self::SETTINGS as $kind => [$env]) {
+            $path = trim((string) ($paths[$kind] ?? ''));
+            if ($path === '') {
+                $path = trim((string) getenv($env));
             }
+            $configured = $path !== '';
+            if (!$configured && $kind === 'recorded') {
+                $path = $recorderFile ?? InputRecorder::destination() ?? (string) InputRecorder::destination('1');
+            }
+            if ($path === '') {
+                continue;
+            }
+            $path = self::fromProjectRoot($path);
+            $label = ($labels[$kind] ?? $env) . ' is ' . $path . ', but ';
+            if (!is_file($path)) {
+                if ($configured && $kind === 'recorded') {
+                    $warnings[] = $label . 'nothing has been recorded there yet, so no recorded inputs were used';
+                } elseif ($configured) {
+                    $errors[] = $label . 'there is no file there';
+                }
+                continue;
+            }
+            $raw = @file_get_contents($path);
+            if ($raw === false) {
+                if ($configured) {
+                    $errors[] = $label . "it can't be read";
+                }
+                continue;
+            }
+            if ($kind === 'recorded') {
+                $lines = 0;
+                $skipped = 0;
+                $data = self::parseRecordedInputs($raw, $lines, $skipped);
+                if ($skipped > 0 && $skipped === $lines) {
+                    if ($configured) {
+                        $errors[] = $label . 'it has no recorded inputs (JSON or JSON lines with a "path" or "route")';
+                    }
+                    continue;
+                }
+                if ($skipped > 0) {
+                    $warnings[] = $label . $skipped . ' of its ' . $lines . " entries aren't recorded inputs and were skipped";
+                }
+            } elseif ($kind === 'openapi') {
+                $data = self::parseOpenApi($raw);
+                if ($data === null) {
+                    if ($configured) {
+                        $errors[] = $label . 'it is not an OpenAPI JSON document (with a "paths" object)';
+                    }
+                    continue;
+                }
+            } else {
+                $data = self::parseDeclaredInputs($raw);
+                if ($data === null) {
+                    if ($configured) {
+                        $errors[] = $label . 'it is not declared inputs (JSON mapping route paths to their inputs)';
+                    }
+                    continue;
+                }
+            }
+            $sources[$kind] = $data;
         }
-        if (is_string($recorded) && trim($recorded) !== '' && is_file($recorded)) {
-            $sources['recorded'] = self::loadRecordedInputs($recorded);
-        }
-        $declared = getenv('AIWAF_DECLARED_INPUTS_PATH');
-        if ($declared !== false && trim($declared) !== '' && is_file($declared)) {
-            $sources['declared'] = self::loadDeclaredInputs($declared);
-        }
-        return $sources;
+        return [$sources, $errors, $warnings];
+    }
+
+    /**
+     * A relative path in the project root, or in the current folder when only that has the file
+     * (aiwaf run from another project, or installed globally); PathManifest::locate().
+     */
+    public static function fromProjectRoot(string $path): string
+    {
+        return PathManifest::locate($path);
     }
 
     /**
@@ -46,12 +132,17 @@ final class InputSources
     public static function loadOpenApi(string $path): array
     {
         $raw = @file_get_contents($path);
-        if ($raw === false) {
-            return [];
-        }
+        return $raw === false ? [] : (self::parseOpenApi($raw) ?? []);
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>|null null when $raw isn't an OpenAPI JSON document
+     */
+    private static function parseOpenApi(string $raw): ?array
+    {
         $doc = json_decode($raw, true);
         if (!is_array($doc) || !isset($doc['paths']) || !is_array($doc['paths'])) {
-            return [];
+            return null;
         }
 
         $routes = [];
@@ -138,9 +229,20 @@ final class InputSources
     public static function loadRecordedInputs(string $path): array
     {
         $raw = @file_get_contents($path);
-        if ($raw === false) {
-            return [];
-        }
+        $lines = 0;
+        $skipped = 0;
+        return $raw === false ? [] : self::parseRecordedInputs($raw, $lines, $skipped);
+    }
+
+    /**
+     * Lines that aren't JSON (a write cut off when the disk filled, say) are skipped and counted.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private static function parseRecordedInputs(string $raw, int &$lines, int &$skipped): array
+    {
+        $lines = 0;
+        $skipped = 0;
         $records = json_decode($raw, true);
         if (is_array($records) && (isset($records['path']) || isset($records['route']))) {
             $records = [$records];
@@ -148,23 +250,20 @@ final class InputSources
             $records = [];
             foreach (preg_split('/\r?\n/', trim($raw)) ?: [] as $line) {
                 $line = trim($line);
-                if ($line === '') {
-                    continue;
-                }
-                $row = json_decode($line, true);
-                if (is_array($row)) {
-                    $records[] = $row;
+                if ($line !== '') {
+                    $records[] = json_decode($line, true);
                 }
             }
         }
 
+        // An entry that isn't a record with a path (not JSON, a cut-off write, or another kind of
+        // file such as an OpenAPI document) is skipped and counted.
+        $lines = count($records);
         $routes = [];
         foreach ($records as $record) {
-            if (!is_array($record)) {
-                continue;
-            }
-            $rawPath = $record['path'] ?? ($record['route'] ?? null);
+            $rawPath = is_array($record) ? ($record['path'] ?? ($record['route'] ?? null)) : null;
             if (!is_string($rawPath) || $rawPath === '') {
+                $skipped++;
                 continue;
             }
             $normPath = Exemptions::normalizePath($rawPath, null);
@@ -219,15 +318,29 @@ final class InputSources
     public static function loadDeclaredInputs(string $path): array
     {
         $raw = @file_get_contents($path);
-        if ($raw === false) {
-            return [];
-        }
+        return $raw === false ? [] : (self::parseDeclaredInputs($raw) ?? []);
+    }
+
+    /**
+     * @return array<string, mixed>|null null when $raw isn't JSON mapping route paths ("/...") to
+     *   their inputs (directly or under "routes"), so a file of another kind isn't taken as empty
+     */
+    private static function parseDeclaredInputs(string $raw): ?array
+    {
         $data = json_decode($raw, true);
         if (!is_array($data)) {
-            return [];
+            return null;
         }
-        $routes = $data['routes'] ?? $data;
-        return is_array($routes) ? $routes : [];
+        $routes = array_key_exists('routes', $data) ? $data['routes'] : $data;
+        if (!is_array($routes)) {
+            return null;
+        }
+        foreach ($routes as $path => $inputs) {
+            if (is_string($path) && strpos($path, '/') === 0 && is_array($inputs)) {
+                return $routes;
+            }
+        }
+        return $routes === [] ? [] : null;
     }
 
     private static function schemaToInputType(array $schema, array $allSchemas): string
