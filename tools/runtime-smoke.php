@@ -1,6 +1,6 @@
 <?php
-// Exercises the request path without the framework dev dependencies, so CI can run it on every
-// PHP version composer.json allows (the PHPUnit suite needs Laravel 11 and Symfony 7, so PHP 8.2+).
+// Exercises the request path without the framework dev dependencies, as an installed package
+// runs it. CI runs it on every PHP version composer.json allows.
 declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';

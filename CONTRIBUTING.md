@@ -54,7 +54,7 @@ composer run validate-all
 
 ### Code and test conventions
 
-- Maintain PHP `>= 8.0` compatibility across `src/`, `bin/`, and `tests/`.
+- Maintain PHP `>= 8.3` compatibility across `src/`, `bin/`, and `tests/`.
 - Keep unit tests focused and isolated (prefer `AIWAF_STORAGE_BACKEND=memory` or temp directories cleaned up in `tearDown()` rather than mutating tracked files in `resources/`).
 - Check syntax of CLI executables (`php -l bin/aiwaf bin/aiwaf-detect`) and verify Composer metadata (`composer validate --no-check-publish`) before opening a pull request.
 - Test modules mirror production features across core components, shared corpus fixtures (`tests/fixtures/`), HTTP framework adapters (`TestHttpAdapterParity.php`), CLI tooling (`TestCliAndHelpersParity.php`), and end-to-end runtime lifecycles (`TestRuntimeIntegrationParity.php`).

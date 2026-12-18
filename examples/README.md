@@ -36,9 +36,9 @@ docker compose -f examples/sandbox/docker-compose.yml up --build
 
 This starts:
 
-- AIWAF Laravel sandbox (`PHP 8.1`) on `http://localhost:8081`
-- AIWAF Symfony sandbox (`PHP 8.2`) on `http://localhost:8082`
-- AIWAF WordPress sandbox (`PHP 8.0`) on `http://localhost:8083`
+- AIWAF Laravel sandbox (`PHP 8.3`) on `http://localhost:8081`
+- AIWAF Symfony sandbox (`PHP 8.4`) on `http://localhost:8082`
+- AIWAF WordPress sandbox (`PHP 8.5`) on `http://localhost:8083`
 - Juice Shop on `http://localhost:3001`
 
 Each sandbox forwards traffic to the internal `juice:3000` target after AIWAF checks.

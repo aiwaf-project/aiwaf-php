@@ -7,7 +7,9 @@
 License does not allow providing AIWAF's functionality to third parties as a hosted or managed
 service. Check that your use fits before you upgrade.
 
-Requires PHP 8.0 or later (was documented as 7.4). Runtime dependency: `nikic/php-parser`.
+Requires PHP 8.3 or later (was documented as 7.4): only PHP branches that still get security
+fixes are supported. PHP 8.0 and 8.1 no longer get them, and 8.2 stops on 31 December 2026.
+Runtime dependency: `nikic/php-parser`.
 
 ### Protection
 

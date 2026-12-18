@@ -22,7 +22,7 @@ AIWAF is a defense-in-depth component. It does not replace secure application co
 
 ## Requirements
 
-- PHP `>= 8.0`
+- PHP `>= 8.3`, the oldest PHP branch that still gets security fixes
 - Composer (`nikic/php-parser` installed automatically)
 - Optional: `ext-redis` (Redis rate-limiting & honeypot cache), `ext-apcu` (APCu driver/cache), `ext-pdo_sqlite` / `ext-pdo_mysql` (DB rate limiting & `db` storage backend), `ext-zlib` (gzip/deflate payload inspection & `.gz` log parsing)
 

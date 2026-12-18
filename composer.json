@@ -10,7 +10,7 @@
       }
     ],
     "require": {
-      "php": ">=8.0",
+      "php": ">=8.3",
       "nikic/php-parser": "^4.15 || ^5.0"
     },
     "suggest": {
