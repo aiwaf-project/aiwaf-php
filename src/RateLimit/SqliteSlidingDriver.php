@@ -31,10 +31,17 @@ final class SqliteSlidingDriver implements DriverInterface
             $count = $this->pdo->prepare('SELECT COUNT(*) FROM ratelimit_events WHERE bucket_key = :key AND observed_at > :cutoff');
             $count->execute(['key' => $key, 'cutoff' => $cutoff]);
             $result = (int) $count->fetchColumn();
-            $this->pdo->commit();
+            // The transaction was opened with BEGIN IMMEDIATE, not PDO::beginTransaction(), so it
+            // is closed the same way: before PHP 8.4, PDO::commit() only knows transactions PDO
+            // began itself and throws "There is no active transaction".
+            $this->pdo->exec('COMMIT');
             return $result;
         } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
+            try {
+                $this->pdo->exec('ROLLBACK');
+            } catch (\Throwable $ignored) {
+                // Already rolled back, for example by SQLite after a failed statement.
+            }
             throw $e;
         }
     }

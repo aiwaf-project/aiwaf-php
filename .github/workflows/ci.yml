@@ -57,6 +57,11 @@ jobs:
           coverage: none
           tools: composer:v2
 
+      # Composer resolves require-dev even with --no-dev, and the dev packages (Laravel 11,
+      # Symfony 7) need PHP 8.2+, so drop them from this job's copy of composer.json first.
+      - name: Drop dev dependencies
+        run: php -r '$f = "composer.json"; $j = json_decode(file_get_contents($f), true); unset($j["require-dev"]); file_put_contents($f, json_encode($j, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");'
+
       - name: Install runtime dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --no-progress
 
