@@ -56,6 +56,15 @@ final class RouteRisks
      * @var array{0: string, 1: string}|null
      */
     public ?array $staleTemplate = null;
+    /**
+     * Set when the framework matched a route with an action the manifest doesn't record for it
+     * (the route now points at a different controller, or a closure): [template, manifest
+     * action(s), matched action]. That route's schema and risks aren't applied, and the request
+     * gets the general checks.
+     *
+     * @var array{0: string, 1: string, 2: string}|null
+     */
+    public ?array $staleAction = null;
 
     public function __construct(?array $manifest)
     {
@@ -136,6 +145,7 @@ final class RouteRisks
                 'risks' => $risks,
                 'path_types' => $pathTypes,
                 'handlers' => $handlers,
+                'view' => $handlers === null ? strtolower(ltrim((string) ($entry['view'] ?? ''), '\\')) : '',
             ] + $schema;
         }
 
@@ -298,6 +308,10 @@ final class RouteRisks
     {
         $manifestView = ltrim($manifestView, '\\');
         $matchedView = ltrim($matchedView, '\\');
+        if ($matchedView !== '' && strpos($matchedView, '::') === false) {
+            // Symfony names an invokable controller by its class alone.
+            $matchedView .= '::__invoke';
+        }
         if ($manifestView === $matchedView) {
             return true;
         }
@@ -315,6 +329,35 @@ final class RouteRisks
         $host = strtolower(trim($host));
         $this->requestHost = preg_replace('/:\d+$/', '', $host) ?? $host;
         $this->matchedRoute = $matched;
+        // Notes about the previous request (long-running workers reuse this object).
+        $this->staleTemplate = null;
+        $this->staleAction = null;
+    }
+
+    /**
+     * Whether the framework matched this route with an action the manifest doesn't record for it
+     * (the route now points at another controller, or at a closure). Notes it in staleAction;
+     * such a route's schema and risks belong to the old action and aren't applied. False when
+     * they agree, or when either side doesn't name its action.
+     */
+    private function actionChanged(array $route): bool
+    {
+        $matched = $this->matchedRoute['view'] ?? null;
+        if (!is_string($matched)) {
+            return false;
+        }
+        $matched = strtolower($matched);
+        $known = $route['handlers'] === null ? [$route['view']] : array_column($route['handlers'], 'view');
+        if ($known === [] || in_array('', $known, true)) {
+            return false;
+        }
+        foreach ($known as $view) {
+            if (self::sameView($view, $matched)) {
+                return false;
+            }
+        }
+        $this->staleAction = [$route['path'], implode(', ', array_unique($known)), $matched === '' ? 'a closure' : $matched];
+        return true;
     }
 
     /**
@@ -325,6 +368,9 @@ final class RouteRisks
      */
     private function selectHandler(array $route, string $method): ?array
     {
+        if ($this->actionChanged($route)) {
+            return null;
+        }
         if ($route['handlers'] === null) {
             return $route;
         }
@@ -445,7 +491,7 @@ final class RouteRisks
     {
         $path = $path !== '' ? $path : '/';
         $route = $this->findRoute($path);
-        if ($route !== null) {
+        if ($route !== null && !$this->actionChanged($route)) {
             $items = self::requestInputs($query, $body);
             foreach ($this->pathParameters($route, $path) ?? [] as [$name, $value, $_offset]) {
                 $items[] = [$name, $value];

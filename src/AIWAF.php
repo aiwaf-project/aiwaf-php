@@ -266,8 +266,10 @@ class AIWAF
         $queryStr = isset($_SERVER['QUERY_STRING']) ? (string) $_SERVER['QUERY_STRING'] : http_build_query($_GET);
         $bodyForRisks = $rawBody ?? ($_POST !== [] ? http_build_query($_POST) : '');
 
+        $staleLogged = [];
         if (!$ipExempt && $routeRisks !== null && !$routeRisks->isEmpty() && $riskMode !== 'off') {
             $riskEvents = $routeRisks->inspect($path, $queryStr, $bodyForRisks);
+            self::logStaleManifest($routeRisks, $staleLogged);
             if ($riskEvents !== []) {
                 self::$requestContext['flagged'] = true;
                 foreach ($riskEvents as $ev) {
@@ -292,10 +294,7 @@ class AIWAF
             $foundRule = ($sqlDetailed !== null && (int) $sqlDetailed['status'] === 403) ? $sqlDetailed['rule'] : null;
             $foundSource = $sqlDetailed['source'] ?? 'payload';
             $review = $routeRisks->reviewFoundMethod($routedMethod, $path, $queryStr, $bodyForRisks, $inspectionLimit, $foundRule, $foundSource);
-            if ($routeRisks->staleTemplate !== null) {
-                Utils::log('Route manifest out of date: matched ' . $routeRisks->staleTemplate[0] . ' used '
-                    . $routeRisks->staleTemplate[1] . '; run aiwaf init again');
-            }
+            self::logStaleManifest($routeRisks, $staleLogged);
             if ($review !== null) {
                 $detail = $review['input'] ?? ($review['rule'] ?? '');
                 Utils::log('Route schema ' . $review['action'] . ' route=' . $review['route'] . ' detail=' . substr((string) $detail, 0, 64));
@@ -707,6 +706,32 @@ class AIWAF
             return;
         }
         \AIWAF\Core\BlockResponses::sendUnavailableResponse();
+    }
+
+    /**
+     * Logs what the route checks noted about an out-of-date manifest, each line once per request
+     * (the risk checks and the schema review both look the route up).
+     *
+     * @param array<string, true> $logged
+     */
+    private static function logStaleManifest(\AIWAF\Core\RouteRisks $routeRisks, array &$logged): void
+    {
+        $lines = [];
+        if ($routeRisks->staleTemplate !== null) {
+            $lines[] = 'Route manifest out of date: matched ' . $routeRisks->staleTemplate[0] . ' used '
+                . $routeRisks->staleTemplate[1] . '; run aiwaf init again';
+        }
+        if ($routeRisks->staleAction !== null) {
+            $lines[] = 'Route manifest out of date: ' . $routeRisks->staleAction[0] . ' is served by '
+                . $routeRisks->staleAction[2] . ', the manifest has ' . $routeRisks->staleAction[1]
+                . '; its schema and risk rules are not applied; run aiwaf init again';
+        }
+        foreach ($lines as $line) {
+            if (!isset($logged[$line])) {
+                $logged[$line] = true;
+                Utils::log($line);
+            }
+        }
     }
 
     private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null): void

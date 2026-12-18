@@ -56,6 +56,16 @@ Run these from your project's root folder.
 
    For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. If `bootstrap/app.php` registers routes with `withRouting(using: ...)`, the CLI can't follow them without running the app: it warns and tells you to run `php artisan aiwaf:init`. Prefer Artisan when you can run it.
 
+   Run `init` again whenever routes change. To catch a deploy that changed routes without it, run this in CI:
+
+   ```bash
+   php artisan aiwaf:diagnose
+   ```
+
+   It compares the manifest with the routes Laravel serves and exits with status 1 if any route is missing from the manifest, changed (methods, domain, controller action or parameter names) or no longer served, listing each one (`--json` reports them under `route_manifest`). It compares routes only: an action that now reads other inputs shows up when you rerun `init`, whose audit reads the code. A manifest that exists but can't be read also fails it; a missing manifest is a warning, not a failure.
+
+   A stale manifest never blocks traffic. Routes it lacks, and routes now served by another action or a closure, get the general checks without the old route's schema or risk rules, and the request is logged as `Route manifest out of date`.
+
 4. Start with `AIWAF_PROFILE=monitor`, which logs what AIWAF would block and allows the request. Check the log, then switch to `balanced` or `strict`.
 
 The manifest also gives each route a suggested rate limit. These only tighten the global limit you set; [Rate limits from the manifest](#rate-limits-from-the-manifest) explains how to change that.

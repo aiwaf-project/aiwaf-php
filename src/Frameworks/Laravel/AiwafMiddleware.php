@@ -36,7 +36,7 @@ class AiwafMiddleware
                 'uri' => method_exists($route, 'uri') ? '/' . ltrim((string) $route->uri(), '/') : null,
                 'method' => strtoupper((string) $request->getMethod()),
                 'domain' => method_exists($route, 'getDomain') ? $route->getDomain() : null,
-                'view' => self::actionView(method_exists($route, 'getActionName') ? (string) $route->getActionName() : ''),
+                'view' => method_exists($route, 'getActionName') ? LiveRoutes::actionView((string) $route->getActionName()) : null,
                 'parameters' => self::rawParameters($route),
             ];
         }
@@ -73,14 +73,5 @@ class AiwafMiddleware
             }
         }
         return $parameters;
-    }
-
-    private static function actionView(string $actionName): string
-    {
-        if ($actionName === '' || $actionName === 'Closure') {
-            return '';
-        }
-        [$class, $method] = array_pad(explode('@', $actionName, 2), 2, '__invoke');
-        return ltrim($class, '\\') . '::' . $method;
     }
 }

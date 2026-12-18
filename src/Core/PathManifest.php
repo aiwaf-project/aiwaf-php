@@ -110,6 +110,145 @@ class PathManifest
         return end($parts) . ($method !== null ? '::' . $method : '');
     }
 
+    /**
+     * How a manifest's routes differ from the routes the framework serves now: routes it lacks
+     * (missing), routes whose methods, domains or actions changed (changed, renamed parameters
+     * included) and routes no longer served (removed). Empty when the manifest is current.
+     * Only routes are compared: a change inside an action that reads other inputs needs `init`
+     * (its audit) to show.
+     *
+     * @param array<string, mixed> $manifestRoutes
+     * @param array<string, mixed> $liveRoutes
+     * @return array<int, array{kind: string, path: string, detail: string}>
+     */
+    public static function compareRoutes(array $manifestRoutes, array $liveRoutes): array
+    {
+        $index = static function (array $routes): array {
+            $out = [];
+            foreach ($routes as $path => $entry) {
+                if (is_string($path) && is_array($entry)) {
+                    $out[RouteRisks::templateKey($path)] = [$path, self::handlerMap($entry)];
+                }
+            }
+            return $out;
+        };
+        $manifest = $index($manifestRoutes);
+        $live = $index($liveRoutes);
+        $issues = [];
+        $missing = array_diff_key($live, $manifest);
+        $removed = array_diff_key($manifest, $live);
+
+        // A parameter renamed in the route (or not yet in an older manifest): the one unmatched
+        // manifest route of the same shape, which is the one the firewall falls back to.
+        $shape = static fn (string $key): string => RouteRisks::compileRoute(Exemptions::normalizePath($key, false))['pattern'];
+        $removedShapes = [];
+        foreach (array_keys($removed) as $key) {
+            $removedShapes[$shape((string) $key)][] = $key;
+        }
+        foreach ($missing as $key => [$path, $handlers]) {
+            $same = $removedShapes[$shape((string) $key)] ?? [];
+            if (count($same) !== 1) {
+                continue;
+            }
+            [$oldPath, $oldHandlers] = $removed[$same[0]];
+            $detail = 'parameters renamed from ' . $oldPath;
+            $diff = self::handlerDiff($oldHandlers, $handlers);
+            $issues[] = ['kind' => 'changed', 'path' => $path, 'detail' => $diff === '' ? $detail : $detail . '; ' . $diff];
+            unset($missing[$key], $removed[$same[0]]);
+        }
+
+        foreach ($missing as [$path, $handlers]) {
+            $issues[] = ['kind' => 'missing', 'path' => $path, 'detail' => self::describeHandlers($handlers)];
+        }
+        foreach (array_intersect_key($live, $manifest) as $key => [$path, $handlers]) {
+            $diff = self::handlerDiff($manifest[$key][1], $handlers);
+            if ($diff !== '') {
+                $issues[] = ['kind' => 'changed', 'path' => $path, 'detail' => $diff];
+            }
+        }
+        foreach ($removed as [$path, $handlers]) {
+            $issues[] = ['kind' => 'removed', 'path' => $path, 'detail' => self::describeHandlers($handlers)];
+        }
+        usort($issues, static fn (array $a, array $b): int => [$a['path'], $a['kind']] <=> [$b['path'], $b['kind']]);
+        return $issues;
+    }
+
+    /**
+     * "host METHOD" => action for each method a route serves, from its handlers or, in manifests
+     * without them, its methods and view.
+     *
+     * @return array<string, string>
+     */
+    private static function handlerMap(array $entry): array
+    {
+        $handlers = isset($entry['handlers']) && is_array($entry['handlers']) && $entry['handlers'] !== []
+            ? $entry['handlers']
+            : [['host' => '', 'methods' => (array) ($entry['methods'] ?? []), 'view' => (string) ($entry['view'] ?? '')]];
+        $map = [];
+        foreach ($handlers as $handler) {
+            if (!is_array($handler)) {
+                continue;
+            }
+            $methods = array_map('strtoupper', array_map('strval', (array) ($handler['methods'] ?? [])));
+            $methods = array_diff($methods === [] ? self::ALL_METHODS : $methods, ['HEAD', 'OPTIONS']);
+            foreach ($methods as $method) {
+                $map[ltrim(strtolower((string) ($handler['host'] ?? '')) . ' ' . $method)] = ltrim((string) ($handler['view'] ?? ''), '\\');
+            }
+        }
+        ksort($map);
+        return $map;
+    }
+
+    /** What changed between two handler maps, as one line; '' when they agree. */
+    private static function handlerDiff(array $old, array $new): string
+    {
+        $parts = [];
+        $added = array_keys(array_diff_key($new, $old));
+        $gone = array_keys(array_diff_key($old, $new));
+        if ($added !== []) {
+            $parts[] = implode(', ', $added) . ' added';
+        }
+        if ($gone !== []) {
+            $parts[] = implode(', ', $gone) . ' no longer served';
+        }
+        foreach (array_intersect_key($new, $old) as $key => $view) {
+            if (!self::sameActionName($old[$key], $view)) {
+                [$was, $now] = self::shortView($old[$key]) === self::shortView($view)
+                    ? [$old[$key], $view] : [self::shortView($old[$key]), self::shortView($view)];
+                $parts[] = $key . ' now ' . ($now === '' ? 'a closure' : $now) . ', was ' . ($was === '' ? 'a closure' : $was);
+            }
+        }
+        return implode('; ', $parts);
+    }
+
+    /**
+     * Whether two recorded actions are the same: equal, or one relative to a namespace the
+     * other ends with (manifests from a file scan may record OrderController::show).
+     */
+    private static function sameActionName(string $a, string $b): bool
+    {
+        $a = strtolower(ltrim($a, '\\'));
+        $b = strtolower(ltrim($b, '\\'));
+        if ($a === $b) {
+            return true;
+        }
+        [$short, $long] = strlen($a) < strlen($b) ? [$a, $b] : [$b, $a];
+        return substr($long, -strlen($short) - 1) === '\\' . $short;
+    }
+
+    private static function describeHandlers(array $map): string
+    {
+        $byView = [];
+        foreach ($map as $key => $view) {
+            $byView[$view][] = $key;
+        }
+        $parts = [];
+        foreach ($byView as $view => $keys) {
+            $parts[] = implode(', ', $keys) . ' ' . ($view === '' ? 'closure' : self::shortView((string) $view));
+        }
+        return implode('; ', $parts);
+    }
+
     public static function loadManifest(string $manifestPath = self::DEFAULT_MANIFEST_PATH): ?array
     {
         $manifestPath = self::resolvePath($manifestPath);

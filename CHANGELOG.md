@@ -34,6 +34,15 @@ Runtime dependency: `nikic/php-parser`.
   applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
   request method, so they can't pick a handler and return `ambiguous` on such paths: use
   `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
+- **Stale manifest check:** `php artisan aiwaf:diagnose` compares `.aiwaf/paths.json` with the
+  routes Laravel serves and fails (exit status 1) when a route is missing, changed (methods,
+  domain, controller action, parameter names) or removed, listing each and telling you to rerun
+  `php artisan aiwaf:init`; `--json` adds `route_manifest`. It no longer prints
+  `Configuration valid.` alone over an out-of-date manifest. A manifest that can't be read (not
+  valid JSON, or over 2 MB) also fails it; a missing manifest is a warning. At runtime nothing is
+  blocked for it: a route now served by another action or a closure is checked without the old
+  action's schema and risk rules, and logged as `Route manifest out of date`. Symfony invokable
+  controllers (named by their class alone) match their `::__invoke` manifest entries.
 - **The route the framework matched:** Laravel's middleware and Symfony's subscriber pass the
   matched route's template, routed method, action and raw parameters (Laravel also its domain),
   and AIWAF uses that route's schema, risks and generated rate limit instead of choosing a

@@ -96,7 +96,8 @@ class AiwafSubscriber implements EventSubscriberInterface
         return [
             'uri' => $template,
             'method' => strtoupper((string) $request->getMethod()),
-            'view' => is_string($controller) ? ltrim($controller, '\\') : '',
+            // '' for a closure; null when the controller isn't named (an array callable).
+            'view' => $controller instanceof \Closure ? '' : (is_string($controller) ? ltrim($controller, '\\') : null),
             'parameters' => $parameters,
         ];
     }
