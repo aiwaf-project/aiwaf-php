@@ -28,6 +28,9 @@ class AiwafWordPressAdapter
 
     public static function onInit(): void
     {
+        if (self::isCli()) {
+            return;
+        }
         $authenticated = function_exists('is_user_logged_in') && (bool) is_user_logged_in();
         $routeOptions = [];
 
@@ -44,7 +47,16 @@ class AiwafWordPressAdapter
 
     public static function onShutdown(): void
     {
+        if (self::isCli()) {
+            return;
+        }
         $status = http_response_code();
         AIWAF::recordResponse(is_int($status) && $status > 0 ? $status : 200);
+    }
+
+    /** WP-CLI and other command-line runs fire init too, but they aren't HTTP requests. */
+    private static function isCli(): bool
+    {
+        return PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg' || (defined('WP_CLI') && WP_CLI);
     }
 }

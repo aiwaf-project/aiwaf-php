@@ -25,6 +25,20 @@ final class Paths
         return $package . '/resources';
     }
 
+    /**
+     * The application's root: the folder holding vendor/ when installed with Composer, otherwise
+     * this package's folder.
+     */
+    public static function projectRoot(): string
+    {
+        $package = dirname(__DIR__, 2);
+        $vendor = dirname($package, 2);
+        if (is_file($vendor . '/autoload.php') && is_dir($vendor . '/composer')) {
+            return dirname($vendor);
+        }
+        return $package;
+    }
+
     public static function resource(string $name): string
     {
         return self::resourceDir() . '/' . $name;

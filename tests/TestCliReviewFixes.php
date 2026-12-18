@@ -10,6 +10,8 @@ use AIWAF\Core\MethodInference;
 use AIWAF\Core\RouteRisks;
 use AIWAF\Core\TelemetryHook;
 use AIWAF\HoneypotChecker;
+use AIWAF\Core\PathManifest;
+use AIWAF\Core\RouteAttributeResolver;
 use AIWAF\Core\InputRecorder;
 use AIWAF\Core\InputSources;
 use AIWAF\Core\LogAnalyzer;
@@ -435,6 +437,61 @@ PHP);
         $this->assertSame(TelemetryHook::STAGE_WRITE, $event['stage'] ?? null);
     }
 
+    public function testWordPressAdapterLeavesWpCliAlone(): void
+    {
+        $out = $this->child(
+            "function add_action(\$h, \$cb, \$p = 10) { \$GLOBALS['hooks'][\$h][] = \$cb; }\n"
+            . "function is_user_logged_in() { return false; }\n"
+            . "function apply_filters(\$n, \$v) { return \$v; }\n"
+            . "\\AIWAF\\Frameworks\\WordPress\\AiwafWordPressAdapter::register();\n"
+            . "foreach (\$GLOBALS['hooks']['init'] as \$cb) { \$cb(); }\n"
+            . "foreach (\$GLOBALS['hooks']['shutdown'] as \$cb) { \$cb(); }\n"
+            . "echo 'COMMAND CONTINUES';\n",
+            'AIWAF_RATE_LIMITING_ENABLED=true',
+            false
+        );
+        $this->assertStringContainsString('COMMAND CONTINUES', $out);
+        $this->assertStringNotContainsString('Blocking IP', $out);
+    }
+
+    public function testRelativeManifestPathIsFoundFromAnotherFolder(): void
+    {
+        $cwd = getcwd();
+        chdir($this->tmpDir);
+        try {
+            $resolved = PathManifest::resolvePath('composer.json');
+        } finally {
+            chdir((string) $cwd);
+        }
+        $this->assertSame(\AIWAF\Core\Paths::projectRoot() . '/composer.json', $resolved);
+        $this->assertSame('/nope/paths.json', PathManifest::resolvePath('/nope/paths.json'));
+    }
+
+    public function testOneLineDocblockTagsDoNotIncludeTheCommentEnd(): void
+    {
+        $resolve = static fn (string $method): array
+            => RouteAttributeResolver::resolveController(OneLineDocblockController::class . '::' . $method);
+
+        $this->assertSame(['rate_limit'], $resolve('show')['require']);
+        $this->assertSame(['rate_limit', 'honeypot'], $resolve('list')['only']);
+        $this->assertSame(['uuid_tamper'], $resolve('edit')['except']);
+    }
+
+    public function testUpdatingOneExemptionKeepsTheOthersDates(): void
+    {
+        $dir = $this->tmpDir . '/exempt';
+        $storage = new PolicyCsvStorage($dir);
+        file_put_contents($dir . '/path_exemptions.csv', "path,reason,added_date\n/old,legacy,2025-01-02T03:04:05Z\n");
+
+        $storage->updatePathExemption('/health', 'probe');
+        $rows = array_map('str_getcsv', file($dir . '/path_exemptions.csv', FILE_IGNORE_NEW_LINES) ?: []);
+        $byPath = array_column($rows, 2, 0);
+
+        $this->assertSame('2025-01-02T03:04:05Z', $byPath['/old']);
+        $this->assertNotSame('2025-01-02T03:04:05Z', $byPath['/health']);
+        $this->assertNotSame('', $byPath['/health']);
+    }
+
     /**
      * Runs $code in a child PHP process (protect() exits when it blocks) and returns its output.
      */
@@ -470,4 +527,17 @@ PHP);
         exec($cmd, $out, $code);
         return [$code, implode("\n", $out)];
     }
+}
+
+final class OneLineDocblockController
+{
+    /** @aiwaf-require rate_limit */
+    public function show(): void {}
+
+    /**
+     * @aiwaf-only rate_limit, honeypot */
+    public function list(): void {}
+
+    /** @aiwaf-except uuid-tamper */
+    public function edit(): void {}
 }

@@ -171,14 +171,14 @@ final class RouteAttributeResolver
             }
         }
 
-        if (preg_match('/@aiwaf-only\s+([^\r\n]+)/i', $doc, $m) === 1) {
+        if (preg_match('/@aiwaf-only\s+([\w, \t-]+)/i', $doc, $m) === 1) {
             $items = array_filter(array_map('trim', preg_split('/[,\s]+/', trim($m[1])) ?: []));
             if ($items !== []) {
                 $result['only'] = array_values(array_unique(array_map([self::class, 'normalizeMiddlewareName'], $items)));
             }
         }
 
-        if (preg_match('/@aiwaf-except\s+([^\r\n]+)/i', $doc, $m) === 1) {
+        if (preg_match('/@aiwaf-except\s+([\w, \t-]+)/i', $doc, $m) === 1) {
             $items = array_filter(array_map('trim', preg_split('/[,\s]+/', trim($m[1])) ?: []));
             if ($items !== []) {
                 $result['except'] = array_values(array_unique(array_merge(
@@ -188,7 +188,7 @@ final class RouteAttributeResolver
             }
         }
 
-        if (preg_match('/@aiwaf-require\s+([^\r\n]+)/i', $doc, $m) === 1) {
+        if (preg_match('/@aiwaf-require\s+([\w, \t-]+)/i', $doc, $m) === 1) {
             $items = array_filter(array_map('trim', preg_split('/[,\s]+/', trim($m[1])) ?: []));
             if ($items !== []) {
                 $result['require'] = array_values(array_unique(array_merge(

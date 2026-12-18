@@ -9,11 +9,28 @@ class PathManifest
 
     public static function loadManifest(string $manifestPath = self::DEFAULT_MANIFEST_PATH): ?array
     {
+        $manifestPath = self::resolvePath($manifestPath);
         if (!is_file($manifestPath) || filesize($manifestPath) > 2097152) {
             return null;
         }
         $manifest = json_decode((string) file_get_contents($manifestPath), true);
         return is_array($manifest) ? $manifest : null;
+    }
+
+    /**
+     * A relative path is looked up in the current folder, then in the project root. `init` runs
+     * from the project root, while web requests usually run from public/, so a relative path
+     * written by `init` would otherwise never be found.
+     */
+    public static function resolvePath(string $manifestPath): string
+    {
+        $isAbsolute = $manifestPath === '' || $manifestPath[0] === '/' || $manifestPath[0] === '\\'
+            || preg_match('#^[A-Za-z]:[/\\\\]#', $manifestPath) === 1;
+        if ($isAbsolute || is_file($manifestPath)) {
+            return $manifestPath;
+        }
+        $fromRoot = Paths::projectRoot() . '/' . $manifestPath;
+        return is_file($fromRoot) ? $fromRoot : $manifestPath;
     }
 
     public static function loadRoutes(string $manifestPath): array

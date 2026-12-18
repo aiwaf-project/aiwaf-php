@@ -212,6 +212,7 @@ final class PolicyCsvStorage
             return false;
         }
         $items = $this->readPathExemptions();
+        $dates = StorageOps::readCsvDict($this->dataDir, self::PATH_EXEMPTIONS_CSV, 'path', 'added_date', self::CSV_HEADERS);
         $existed = array_key_exists($norm, $items);
         if ($remove) {
             unset($items[$norm]);
@@ -221,7 +222,8 @@ final class PolicyCsvStorage
         $rows = [];
         $nowIso = StorageOps::nowIso();
         foreach ($items as $p => $r) {
-            $rows[] = [$p, $r, $nowIso];
+            // Only a new path gets today's date; existing rows keep theirs.
+            $rows[] = [$p, $r, ($dates[$p] ?? '') !== '' ? $dates[$p] : $nowIso];
         }
         StorageOps::rewriteCsvRows($this->dataDir, self::PATH_EXEMPTIONS_CSV, $rows, self::CSV_HEADERS);
         return $remove ? $existed : true;
