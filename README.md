@@ -28,15 +28,37 @@ AIWAF is a defense-in-depth component. It does not replace secure application co
 
 ## Installation
 
-```bash
-composer require aayushgauba/aiwaf
-```
+Run these from your project's root folder.
 
-Initialize runtime storage if upgrading or bootstrapping manually:
+1. Install the package:
 
-```bash
-php vendor/aayush-gauba/aiwaf/setup.php
-```
+   ```bash
+   composer require aayushgauba/aiwaf
+   ```
+
+2. Create the runtime folder (needed only when upgrading, or when AIWAF can't create it on first use):
+
+   ```bash
+   php vendor/aayushgauba/aiwaf/setup.php
+   ```
+
+3. Generate the route manifest, `.aiwaf/paths.json`. In Laravel, use Artisan: it reads Laravel's own route list, so every route has the path Laravel serves it at, prefixes included.
+
+   ```bash
+   php artisan aiwaf:init
+   ```
+
+   Anywhere else, use the CLI that Composer installs in `vendor/bin`:
+
+   ```bash
+   vendor/bin/aiwaf init
+   ```
+
+   For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. Prefer Artisan when you can run it.
+
+4. Start with `AIWAF_PROFILE=monitor`, which logs what AIWAF would block and allows the request. Check the log, then switch to `balanced` or `strict`.
+
+The manifest also gives each route a suggested rate limit. These only tighten the global limit you set; [Rate limits from the manifest](#rate-limits-from-the-manifest) explains how to change that.
 
 Runtime artifacts are stored in `aiwaf_data/` at your project root when installed via Composer (outside read-only `vendor/` deployments), or `resources/` inside a source checkout. Move them with `AIWAF_RESOURCE_DIR`. `AIWAF_DATA_DIR` is a separate setting: it holds the CSV policy files (`csv` storage backend, path exemptions), not these runtime artifacts. Keep runtime artifacts out of version control.
 
@@ -134,7 +156,7 @@ Values are normalized and unwrapped across `\uXXXX`, `\xXX`, `%uXXXX`, HTML enti
 
 ## Route Manifests, Method Inference, Declarations & Schema Enforcement
 
-Running `php bin/aiwaf init` (or Laravel `php artisan aiwaf:init`) discovers routes, merges cross-file AST & `FormRequest` schemas, runs static injection analysis, and writes `.aiwaf/paths.json` atomically.
+Running `vendor/bin/aiwaf init` (in Laravel, `php artisan aiwaf:init`, which takes routes from Laravel's router) discovers routes, merges cross-file AST & `FormRequest` schemas, runs static injection analysis, and writes `.aiwaf/paths.json` atomically.
 
 ### Route-Specific Injection Checks (`RouteRisks`)
 
@@ -260,6 +282,8 @@ Attach attributes to Laravel or Symfony controller classes or methods (or use `@
 
 ## CLI Management Tool (`bin/aiwaf` & `bin/aiwaf-detect`)
 
+In a project that installed AIWAF with Composer, run these as `vendor/bin/aiwaf` and `vendor/bin/aiwaf-detect`. The examples use `php bin/aiwaf`, the path inside a checkout of this repository.
+
 Global flags: `--data-dir=DIR` (or `AIWAF_DATA_DIR`), supporting both `--flag=val` and `--flag val`.
 
 ```bash
@@ -310,6 +334,25 @@ $redis = new Redis();
 $redis->connect('127.0.0.1', 6379);
 RateLimiter::initAdapter(new RedisAdapter($redis));
 ```
+
+### Rate limits from the manifest
+
+`init` gives each route in `.aiwaf/paths.json` a suggested limit for its kind: 30 requests a minute for login, form and admin routes, 120 for API routes, 20 for uploads. For each request, AIWAF uses the first of these that applies to the route:
+
+1. A `#[AiwafRateLimit]` attribute on the route.
+2. A `RATE_LIMIT` in `path_rules` (`AIWAF_PATH_RULES`) that you wrote.
+3. The manifest's suggested limit, as `AIWAF_RATE_MANIFEST_LIMITS` allows.
+4. The global limit (`AIWAF_RATE_MAX_REQUESTS` per `AIWAF_RATE_WINDOW_SECONDS`).
+
+`AIWAF_RATE_MANIFEST_LIMITS` decides what the suggested limits can do:
+
+| Value | Effect |
+| --- | --- |
+| `tighten` (default) | A suggested limit applies only when it allows fewer requests per second than the global limit. With a global limit of 2 requests a minute, an API route stays at 2, not 120. |
+| `replace` | The suggested limit replaces the global limit on its route, even when it allows more. |
+| `off` | Suggested limits are ignored. |
+
+A rule you wrote in `path_rules` comes first even when a generated rule names a longer path: a `RATE_LIMIT` on `/api/` still applies to `/api/orders`. When a route's limit uses a different window from the global one and sets no `FLOOD`, the flood threshold is scaled to that window and kept above the route's limit, so 40 per 10 seconds becomes 240 per minute.
 
 ## Training Schema & Anomaly Detection
 
@@ -362,6 +405,7 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_RATE_LIMIT_BACKEND` | `rate_limiting.backend` (`memory` \| `db` \| `redis` \| `apcu`) | `memory` |
 | `AIWAF_RATE_MAX_REQUESTS` / `_WINDOW_SECONDS` / `_FLOOD_THRESHOLD` | Rate & flood thresholds | `20` / `10` / `40` |
 | `AIWAF_RATE_KEY_MODE` | `rate_limiting.key_mode` (`ip_path` \| `ip`) | `ip_path` |
+| `AIWAF_RATE_MANIFEST_LIMITS` | `rate_limiting.manifest_limits`: how the route manifest's suggested limits combine with the global limit (`tighten` \| `replace` \| `off`) | `tighten` |
 | `AIWAF_RATE_SOFT_BLOCK_BLOCKLIST` | `rate_limiting.soft_block_blocklist` | `false` |
 | `AIWAF_HONEYPOT_ENABLED` | `honeypot.enabled` | `true` |
 | `AIWAF_HONEYPOT_FIELD_NAME` | Honeypot field name rendered and checked | `aiwaf_honeytrap` |
@@ -435,7 +479,7 @@ Common script flags:
 ## Troubleshooting
 
 - **No model generated**: Ensure `AIWAF_ACCESS_LOG` points to a readable log file and lower `AIWAF_MIN_TRAIN_LOGS` for small datasets (or pass `--force-ai` when below `AIWAF_MIN_AI_LOGS=10000`).
-- **False-positive blocks on prose or routes**: Test with `AIWAF_PROFILE=monitor`, run `php bin/aiwaf init` so known routes and typed inputs are recorded in `.aiwaf/paths.json`, and configure `AIWAF_KNOWN_PATHS` or `AIWAF::setPathExistsResolver()`.
+- **False-positive blocks on prose or routes**: Test with `AIWAF_PROFILE=monitor`, run `vendor/bin/aiwaf init` (or `php artisan aiwaf:init`) so known routes and typed inputs are recorded in `.aiwaf/paths.json`, and configure `AIWAF_KNOWN_PATHS` or `AIWAF::setPathExistsResolver()`.
 - **HTTP 503 responses**: Shared rate-limit backends fail closed with `503` in `balanced`/`strict` mode (`php bin/aiwaf diagnose` highlights backend issues; `monitor` mode logs and allows traffic through).
 
 ## Contributing

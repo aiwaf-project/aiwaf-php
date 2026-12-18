@@ -104,6 +104,7 @@ final class RuntimeConfig
             'AIWAF_RATE_WINDOW_SECONDS' => ['rate_limiting.window_seconds', 'int'],
             'AIWAF_RATE_FLOOD_THRESHOLD' => ['rate_limiting.flood_threshold', 'int'],
             'AIWAF_RATE_KEY_MODE' => ['rate_limiting.key_mode', 'string'],
+            'AIWAF_RATE_MANIFEST_LIMITS' => ['rate_limiting.manifest_limits', 'string'],
             'AIWAF_RATE_SOFT_BLOCK_BLOCKLIST' => ['rate_limiting.soft_block_blocklist', 'bool'],
             'AIWAF_EXEMPT_IPS' => ['rate_limiting.exempt_ips', 'list'],
             'AIWAF_RATE_LIMIT_DB_PATH' => ['rate_limiting.db_path', 'string'],
@@ -193,6 +194,9 @@ final class RuntimeConfig
         }
         if (!in_array($this->get('rate_limiting.key_mode'), ['ip', 'ip_only', 'ip_path'], true)) {
             $errors[] = 'Invalid rate_limiting.key_mode';
+        }
+        if (!in_array($this->get('rate_limiting.manifest_limits'), PathRulePolicy::MANIFEST_LIMIT_MODES, true)) {
+            $errors[] = 'Invalid AIWAF_RATE_MANIFEST_LIMITS';
         }
         $minFormTime = $this->get('honeypot.min_form_time');
         $maxPageTime = $this->get('honeypot.max_page_time');
@@ -297,6 +301,8 @@ final class RuntimeConfig
                 'window_seconds' => 10,
                 'flood_threshold' => 40,
                 'key_mode' => 'ip_path',
+                // How limits generated into .aiwaf/paths.json combine with this one: tighten, replace or off.
+                'manifest_limits' => 'tighten',
                 'soft_block_blocklist' => false,
                 'exempt_ips' => [],
                 'db_path' => Paths::resource('rate_limit.sqlite'),

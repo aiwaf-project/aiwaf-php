@@ -56,7 +56,22 @@ final class InputSchema
             return [];
         }
         $routes = [];
-        foreach (glob($routesDir . '/*.php') ?: [] as $file) {
+        $scan = glob($routesDir . '/*.php') ?: [];
+        if (class_exists(\PhpParser\ParserFactory::class)) {
+            // Prefixes, groups, chained and resource routes, as Laravel registers them.
+            foreach (LaravelRoutes::discover($root, $failed) as $route) {
+                [$norm, $entry] = PathManifest::buildRouteEntry($route['path'], $route['methods'], $route['view']);
+                self::mergeRouteEntry($routes, $norm, $entry);
+            }
+            // A file the parser couldn't read still gets the plain scan below, with a warning,
+            // rather than leaving its routes out of the manifest.
+            $scan = $failed;
+            foreach ($failed as $file) {
+                trigger_error('AIWAF: could not parse ' . $file . '; its routes were found by a plain scan, without group prefixes.', E_USER_WARNING);
+            }
+        }
+        // Without php-parser, a plain scan of route files that knows only the /api prefix.
+        foreach ($scan as $file) {
             $code = @file_get_contents($file);
             if ($code === false) {
                 continue;

@@ -19,29 +19,11 @@ class AiwafInitCommand extends Command
         $out = (string) $this->option('output');
         $routes = InputSchema::discoverRoutes($root, 'laravel');
 
-        if ($this->laravel !== null && method_exists($this->laravel, 'bound') && $this->laravel->bound('router')) {
-            $router = $this->laravel->make('router');
-            if (is_object($router) && method_exists($router, 'getRoutes')) {
-                foreach ($router->getRoutes() as $route) {
-                    if (!is_object($route) || !method_exists($route, 'uri') || !method_exists($route, 'methods')) {
-                        continue;
-                    }
-                    $uri = '/' . ltrim((string) $route->uri(), '/');
-                    $methods = array_values(array_map('strtoupper', array_map('strval', (array) $route->methods())));
-                    $actionName = method_exists($route, 'getActionName') ? (string) $route->getActionName() : '';
-                    $view = str_replace('@', '::', $actionName);
-                    [$norm, $entry] = PathManifest::buildRouteEntry($uri, $methods, $view);
-                    if (!isset($routes[$norm])) {
-                        $routes[$norm] = $entry;
-                    } else {
-                        $routes[$norm]['methods'] = array_values(array_unique(array_merge(
-                            (array) ($routes[$norm]['methods'] ?? []),
-                            $entry['methods']
-                        )));
-                        sort($routes[$norm]['methods']);
-                    }
-                }
-            }
+        // The live router lists exactly the routes Laravel serves, with every prefix applied, so
+        // when it has routes it replaces what was read from the route files.
+        $live = $this->liveRoutes();
+        if ($live !== []) {
+            $routes = $live;
         }
 
         $manifest = PathManifest::buildManifest('laravel', $routes, ['schema_version' => '1']);
@@ -55,5 +37,57 @@ class AiwafInitCommand extends Command
         PathManifest::writeManifest($manifest, $out);
         $this->info('Wrote ' . count($routes) . ' routes to ' . $out);
         return 0;
+    }
+
+    /**
+     * Routes from Laravel's router, keyed like discoverRoutes(), or [] when it isn't available.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function liveRoutes(): array
+    {
+        if ($this->laravel === null || !method_exists($this->laravel, 'bound') || !$this->laravel->bound('router')) {
+            return [];
+        }
+        $router = $this->laravel->make('router');
+        if (!is_object($router) || !method_exists($router, 'getRoutes')) {
+            return [];
+        }
+        $routes = [];
+        foreach ($router->getRoutes() as $route) {
+            if (!is_object($route) || !method_exists($route, 'uri') || !method_exists($route, 'methods')) {
+                continue;
+            }
+            // Route::fallback() matches any path; it isn't a route of its own.
+            if (property_exists($route, 'isFallback') && $route->isFallback) {
+                continue;
+            }
+            $uri = '/' . ltrim((string) $route->uri(), '/');
+            $methods = array_values(array_map('strtoupper', array_map('strval', (array) $route->methods())));
+            $actionName = method_exists($route, 'getActionName') ? (string) $route->getActionName() : '';
+            $view = $actionName === 'Closure' ? '' : self::shortView($actionName);
+            [$norm, $entry] = PathManifest::buildRouteEntry($uri, $methods, $view);
+            if (!isset($routes[$norm])) {
+                $routes[$norm] = $entry;
+                continue;
+            }
+            $routes[$norm]['methods'] = array_values(array_unique(array_merge(
+                (array) ($routes[$norm]['methods'] ?? []),
+                $entry['methods']
+            )));
+            sort($routes[$norm]['methods']);
+        }
+        return $routes;
+    }
+
+    /** "App\Http\Controllers\OrderController@store" as "OrderController::store", as the route files give it. */
+    private static function shortView(string $actionName): string
+    {
+        if ($actionName === '') {
+            return '';
+        }
+        [$class, $method] = array_pad(explode('@', $actionName, 2), 2, '__invoke');
+        $parts = explode('\\', $class);
+        return end($parts) . '::' . $method;
     }
 }

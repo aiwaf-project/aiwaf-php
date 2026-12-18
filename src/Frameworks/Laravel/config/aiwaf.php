@@ -17,6 +17,9 @@ return [
         'max_requests' => env('AIWAF_RATE_MAX_REQUESTS', 60),
         'window_seconds' => env('AIWAF_RATE_WINDOW_SECONDS', 60),
         'flood_threshold' => env('AIWAF_RATE_FLOOD_THRESHOLD', 40),
+        // Limits `aiwaf:init` generates per route: tighten (only where stricter than the above),
+        // replace (use them as they are) or off.
+        'manifest_limits' => env('AIWAF_RATE_MANIFEST_LIMITS', 'tighten'),
     ],
     'logging_middleware' => [
         'enabled' => env('AIWAF_LOGGING_MIDDLEWARE_ENABLED', true),

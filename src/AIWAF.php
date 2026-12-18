@@ -426,11 +426,16 @@ class AIWAF
             $maxRequests = (int) $runtimeConfig->get('rate_limiting.max_requests', Config::$rateLimitPerMinute);
             $windowSeconds = (int) $runtimeConfig->get('rate_limiting.window_seconds', 60);
             $floodThreshold = (int) $runtimeConfig->get('rate_limiting.flood_threshold', 40);
-            // Path rules first, then the route's own #[AiwafRateLimit], which is more specific.
-            $rateOverrides = \AIWAF\Core\PathRulePolicy::rateOverrides($path, (array) $runtimeConfig->get('path_rules', []));
-            $maxRequests = max(1, (int) ($rateOverrides['MAX'] ?? $rateOverrides['max'] ?? $maxRequests));
-            $windowSeconds = max(1, (int) ($rateOverrides['WINDOW'] ?? $rateOverrides['window'] ?? $windowSeconds));
-            $floodThreshold = max(2, (int) ($rateOverrides['FLOOD'] ?? $rateOverrides['flood'] ?? $floodThreshold));
+            // Path rules (hand-written, then generated ones as rate_limiting.manifest_limits allows),
+            // then the route's own #[AiwafRateLimit], which is more specific.
+            [$maxRequests, $windowSeconds, $floodThreshold] = \AIWAF\Core\PathRulePolicy::rateLimit(
+                $path,
+                (array) $runtimeConfig->get('path_rules', []),
+                max(1, $maxRequests),
+                max(1, $windowSeconds),
+                max(2, $floodThreshold),
+                strtolower((string) $runtimeConfig->get('rate_limiting.manifest_limits', \AIWAF\Core\PathRulePolicy::MANIFEST_LIMITS_TIGHTEN))
+            );
             if (isset($routeOptions['rate_limit']) && is_array($routeOptions['rate_limit'])) {
                 if (isset($routeOptions['rate_limit']['max_requests'])) {
                     $maxRequests = max(1, (int) $routeOptions['rate_limit']['max_requests']);

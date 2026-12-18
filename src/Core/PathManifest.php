@@ -79,7 +79,8 @@ class PathManifest
             if (!is_string($path) || !is_array($entry)) continue;
             $protections = $entry['protections'] ?? [];
             if (!is_array($protections)) continue;
-            $rule = ['PREFIX' => Exemptions::normalizePath($path, true)];
+            // SOURCE marks generated rules, whose rate limits yield to the global limit (PathRulePolicy::rateLimit).
+            $rule = ['PREFIX' => Exemptions::normalizePath($path, true), 'SOURCE' => 'manifest'];
             $disabled = [];
             foreach (self::MIDDLEWARE_NAMES as $name) {
                 $setting = $protections[$name] ?? null;

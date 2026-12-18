@@ -19,9 +19,18 @@ Runtime dependency: `nikic/php-parser`.
   matching the Python and Rust engine on the shared test cases.
 - **Route manifests:** `.aiwaf/paths.json` routes add method validation, input schema checks
   (`AIWAF_ROUTE_SCHEMA_MODE`) and injection-risk checks per route.
+- **Laravel routes:** `php artisan aiwaf:init` takes the route list from Laravel's router, so the
+  manifest has exactly the paths Laravel serves. `vendor/bin/aiwaf init` reads the route files
+  instead: only the files `bootstrap/app.php` or a `RouteServiceProvider` loads, with their API
+  prefix, `Route::prefix()` and `Route::group()` prefixes, and resource routes, nested ones
+  included. A file it can't parse falls back to a plain scan, with a warning.
 - **Rate limiting:** sliding windows in memory, SQLite, Redis and APCu, with a soft limit (429)
   and a flood threshold (403 and a block). Keys are IP and path by default
-  (`AIWAF_RATE_KEY_MODE=ip` for IP only).
+  (`AIWAF_RATE_KEY_MODE=ip` for IP only). The per-route limits `init` suggests in the manifest
+  only tighten the global limit (`AIWAF_RATE_MANIFEST_LIMITS=tighten`); `replace` and `off` are
+  the other choices. A route's `#[AiwafRateLimit]` and your own `path_rules` still come first,
+  even when a generated rule names a longer path. A per-route limit with its own window and no
+  `FLOOD` gets the flood threshold scaled to that window, above the route's limit.
 - **Request body size limit** (413), probe-path blocking, form timing (409 for an expired page),
   UUID tamper scoring after responses, geo allow and block lists, and IP reputation with
   progressive block durations.
