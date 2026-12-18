@@ -62,9 +62,18 @@ PHP;
         $report = InjectionAnalysis::analyzePath(self::$dir, false);
         $manifest = PathManifest::buildManifest('laravel', InputSchema::enrichRoutesWithAst($routes, $report));
         PathManifest::applyAuditReport($manifest, $report, []);
+        // A tight generated limit on the numeric route only; /orders/{slug} keeps a loose one.
+        $manifest['routes']['/orders/{id}']['protections']['rate_limit'] = ['requests' => 6, 'window_seconds' => 60];
+        $manifest['routes']['/orders/{slug}']['protections']['rate_limit'] = ['requests' => 100, 'window_seconds' => 60];
         PathManifest::writeManifest($manifest, self::$dir . '/paths.json');
 
-        self::$port = random_int(20000, 45000);
+        // A port the system says is free, rather than a random one something may already use.
+        $probe = stream_socket_server('tcp://127.0.0.1:0', $code, $error);
+        if ($probe === false) {
+            self::fail('No free port: ' . $error);
+        }
+        self::$port = (int) substr((string) strrchr((string) stream_socket_get_name($probe, false), ':'), 1);
+        fclose($probe);
         self::$log = self::$dir . '/server.log';
         $environment = array_merge(getenv(), [
             'AIWAF_PATH_MANIFEST' => self::$dir . '/paths.json',
@@ -73,7 +82,11 @@ PHP;
             'AIWAF_STORAGE_BACKEND' => 'memory',
             'AIWAF_DISABLE_AI' => '1',
             'AIWAF_AI_ANOMALY_ENABLED' => 'false',
-            'AIWAF_RATE_LIMITING_ENABLED' => 'false',
+            'AIWAF_RATE_LIMITING_ENABLED' => 'true',
+            'AIWAF_RATE_LIMIT_BACKEND' => 'db',
+            'AIWAF_RATE_LIMIT_DB_PATH' => self::$dir . '/rate.sqlite',
+            'AIWAF_RATE_MAX_REQUESTS' => '1000',
+            'AIWAF_RATE_FLOOD_THRESHOLD' => '5000',
             'AIWAF_LOGGING_MIDDLEWARE_ENABLED' => 'false',
             'AIWAF_HEADER_VALIDATION_ENABLED' => 'false',
             'AIWAF_IP_KEYWORD_BLOCK_ENABLED' => 'false',
@@ -91,6 +104,10 @@ PHP;
         }
         fclose($pipes[0]);
         for ($i = 0; $i < 100; $i++) {
+            // php -S exits at once if the port was taken in the meantime: don't probe another server.
+            if (!proc_get_status(self::$server)['running']) {
+                self::fail('The PHP HTTP server exited: ' . file_get_contents(self::$log));
+            }
             $connection = @stream_socket_client('tcp://127.0.0.1:' . self::$port, $code, $error, 0.1);
             if (is_resource($connection)) {
                 fclose($connection);
@@ -169,6 +186,18 @@ PHP;
         $this->assertBlocked('POST', '/orders/42', '_method=PUT&expand=1');
     }
 
+    public function testTheGeneratedRateLimitOfTheMatchedRouteApplies(): void
+    {
+        // /orders/77 fits both templates; only {id}'s limit of 6 a minute applies to it.
+        for ($i = 0; $i < 6; $i++) {
+            $this->assertServed('show', 'GET', '/orders/77');
+        }
+        $this->assertSame(429, $this->request('GET', '/orders/77')[0]);
+        for ($i = 0; $i < 8; $i++) {
+            $this->assertServed('bySlug', 'GET', '/orders/green');
+        }
+    }
+
     public function testOptionalParametersMatchWithAndWithoutTheSegment(): void
     {
         $this->assertServed('archive', 'GET', '/archive?page=2');
@@ -204,9 +233,23 @@ PHP;
         ]]);
         // Without a matched route the path picks /orders/{slug}.
         $this->assertSame('unexpected', $risks->reviewFoundMethod('GET', '/orders/42', 'x=1', '', 65536, null)['action'] ?? null);
-        // Laravel matched a template the manifest lacks (a stale manifest): not another route's schema.
+        // A template the manifest names differently (->parameters() renames, an older init): the one
+        // manifest template of the same shape, noted for a log line.
         $risks->setRequestContext('h', ['uri' => '/orders/{id}', 'method' => 'GET']);
-        $this->assertNull($risks->reviewFoundMethod('GET', '/orders/42', 'x=1', '', 65536, null));
+        $this->assertSame('unexpected', $risks->reviewFoundMethod('GET', '/orders/42', 'x=1', '', 65536, null)['action'] ?? null);
+        $this->assertSame(['/orders/{id}', '/orders/{slug}'], $risks->staleTemplate);
+        // With two of that shape it can't say which: no policy rather than another route's.
+        $two = new RouteRisks(['strict_inputs' => ['allow' => [], 'exempt' => []], 'routes' => [
+            '/orders/{slug}' => ['methods' => ['GET'], 'inputs' => ['lang' => 'text'], 'inputs_complete' => true],
+            '/orders/{code}' => ['methods' => ['GET'], 'inputs' => ['lang' => 'text'], 'inputs_complete' => true],
+        ]]);
+        $two->setRequestContext('h', ['uri' => '/orders/{id}', 'method' => 'GET']);
+        $this->assertNull($two->reviewFoundMethod('GET', '/orders/42', 'x=1', '', 65536, null));
+        $this->assertNull($two->staleTemplate);
+        // Laravel's parameters reach the renamed template by position.
+        $renamed = new RouteRisks(['routes' => ['/n/{num}' => ['methods' => ['GET'], 'inputs' => ['num' => 'int']]]]);
+        $renamed->setRequestContext('h', ['uri' => '/n/{n}', 'parameters' => ['n' => 'x/y']]);
+        $this->assertSame('mismatch', $renamed->reviewFoundMethod('GET', '/n/x/y', '', '', 65536, 'sql_comment', 'path')['action'] ?? null);
         $risks->setRequestContext('h', ['uri' => 'orders/{slug}/', 'method' => 'GET']);
         $this->assertSame('unexpected', $risks->reviewFoundMethod('GET', '/orders/42', 'x=1', '', 65536, null)['action'] ?? null);
     }

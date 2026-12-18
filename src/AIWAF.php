@@ -105,6 +105,15 @@ class AIWAF
         $ip = Utils::getClientIp();
         $path = Utils::getRequestPath();
         $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        // The route a framework adapter matched (Laravel's middleware), and the method it routed
+        // by: Laravel serves a POST with _method=PUT (or X-HTTP-Method-Override) as PUT. Route
+        // decisions (method validation, the route's schema and rate limit) use $routedMethod and
+        // the matched template; checks on the request as sent (body size, headers, form timing)
+        // keep the raw $method, so an override can't skip them.
+        $matchedRoute = isset($routeOptions['matched_route']) && is_array($routeOptions['matched_route']) ? $routeOptions['matched_route'] : null;
+        $routedMethod = strtoupper((string) ($matchedRoute['method'] ?? $method));
+        $routeTemplate = isset($matchedRoute['uri']) && is_string($matchedRoute['uri']) && $matchedRoute['uri'] !== '' ? $matchedRoute['uri'] : null;
+        self::$requestContext['route_template'] = $routeTemplate;
         $startTime = (self::$requestContext['start_time'] ?? null) !== null
             ? (float) self::$requestContext['start_time']
             : microtime(true);
@@ -251,10 +260,7 @@ class AIWAF
             $routeRisks = new \AIWAF\Core\RouteRisks($manifestForRisks);
             // Picks the handler's schema on paths with several handlers; a framework adapter that
             // has already routed the request passes the route it matched as 'matched_route'.
-            $routeRisks->setRequestContext(
-                \AIWAF\Core\TrustedProxy::requestHost($_SERVER),
-                isset($routeOptions['matched_route']) && is_array($routeOptions['matched_route']) ? $routeOptions['matched_route'] : null
-            );
+            $routeRisks->setRequestContext(\AIWAF\Core\TrustedProxy::requestHost($_SERVER), $matchedRoute);
         }
 
         $queryStr = isset($_SERVER['QUERY_STRING']) ? (string) $_SERVER['QUERY_STRING'] : http_build_query($_GET);
@@ -285,7 +291,11 @@ class AIWAF
         if (!$ipExempt && $routeRisks !== null && $routeRisks->hasInputs && $schemaMode !== 'off') {
             $foundRule = ($sqlDetailed !== null && (int) $sqlDetailed['status'] === 403) ? $sqlDetailed['rule'] : null;
             $foundSource = $sqlDetailed['source'] ?? 'payload';
-            $review = $routeRisks->reviewFoundMethod($method, $path, $queryStr, $bodyForRisks, $inspectionLimit, $foundRule, $foundSource);
+            $review = $routeRisks->reviewFoundMethod($routedMethod, $path, $queryStr, $bodyForRisks, $inspectionLimit, $foundRule, $foundSource);
+            if ($routeRisks->staleTemplate !== null) {
+                Utils::log('Route manifest out of date: matched ' . $routeRisks->staleTemplate[0] . ' used '
+                    . $routeRisks->staleTemplate[1] . '; run aiwaf init again');
+            }
             if ($review !== null) {
                 $detail = $review['input'] ?? ($review['rule'] ?? '');
                 Utils::log('Route schema ' . $review['action'] . ' route=' . $review['route'] . ' detail=' . substr((string) $detail, 0, 64));
@@ -311,8 +321,6 @@ class AIWAF
 
         if (!$ipExempt && !$pathExempt) {
             $resolvedMethods = $routeMethods ?? ($manifestRoutes !== [] ? \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) : null);
-            // The method the framework routed by: Laravel serves POST with _method=PUT as PUT.
-            $routedMethod = strtoupper((string) ($routeOptions['matched_route']['method'] ?? $method));
             if (is_array($resolvedMethods) && $resolvedMethods !== []) {
                 $acceptsGet = in_array('GET', $resolvedMethods, true);
                 $acceptsPost = in_array('POST', $resolvedMethods, true);
@@ -442,7 +450,8 @@ class AIWAF
                 max(1, $maxRequests),
                 max(1, $windowSeconds),
                 max(2, $floodThreshold),
-                strtolower((string) $runtimeConfig->get('rate_limiting.manifest_limits', \AIWAF\Core\PathRulePolicy::MANIFEST_LIMITS_TIGHTEN))
+                strtolower((string) $runtimeConfig->get('rate_limiting.manifest_limits', \AIWAF\Core\PathRulePolicy::MANIFEST_LIMITS_TIGHTEN)),
+                $routeTemplate
             );
             if (isset($routeOptions['rate_limit']) && is_array($routeOptions['rate_limit'])) {
                 if (isset($routeOptions['rate_limit']['max_requests'])) {
@@ -890,7 +899,8 @@ class AIWAF
 
         $rules = (array) $runtimeConfig->get('path_rules', []);
         $target = strtolower(trim($middlewareName));
-        $rule = \AIWAF\Core\PathRulePolicy::bestRule($path, $rules);
+        $template = self::$requestContext['route_template'] ?? null;
+        $rule = \AIWAF\Core\PathRulePolicy::bestRule($path, $rules, is_string($template) ? $template : null);
         if ($rule !== null) {
             $disable = $rule['DISABLE'] ?? $rule['disable'] ?? [];
             if (!is_array($disable)) {

@@ -178,7 +178,9 @@ For each route, `.aiwaf/paths.json` records:
 
 For a request to a path with several handlers, AIWAF checks inputs only against the handler that serves it:
 - In Laravel, the `aiwaf` middleware passes the route Laravel matched: its template (`/orders/{id}`), the method it routed by (a form's `_method` included), its domain, its action and its parameters. AIWAF looks the policy up by that template rather than matching the path itself, so templates that overlap (`/orders/{id}` constrained to digits and `/orders/{slug}`) each get their own, and optional (`{year?}`) and multi-segment (`where('path', '.*')`) parameters work. A template missing from the manifest gets no policy until you run `init` again.
-- `_method` is allowed in strict mode alongside the CSRF fields.
+- Symfony's subscriber does the same with the matched route's path (`{id<\d+>}` and `{page?1}` included); the bundle passes it the `router` service.
+- If the manifest names a route's parameters differently from the framework, the one manifest template of the same shape is used and `Route manifest out of date` is logged: run `init` again.
+- On requests a framework routed, `_method` is allowed in strict mode alongside the CSRF fields.
 - Elsewhere, AIWAF picks the handler by the request method and the `Host` header.
 - Behind a trusted proxy (`AIWAF_TRUSTED_PROXIES`), the host comes from `X-Forwarded-Host`.
 - If more than one handler could serve the request with different schemas and nothing says which (for example one handler for any host and one for a subdomain that both accept `POST`), the request is logged as `Route schema ambiguous` and no handler's schema is applied to it, rather than the wrong one.

@@ -25,7 +25,7 @@ final class RouteRisks
     public const INPUT_TYPES = ['int', 'float', 'bool', 'uuid', 'text'];
 
     public const STRICT_ALLOWED = [
-        'csrfmiddlewaretoken', 'csrf_token', '_csrf', '_token', 'authenticity_token', '_method',
+        'csrfmiddlewaretoken', 'csrf_token', '_csrf', '_token', 'authenticity_token',
         'utm_*', 'fbclid', 'gclid', 'msclkid', '_',
     ];
 
@@ -47,6 +47,15 @@ final class RouteRisks
     private ?array $matchedRoute = null;
     /** @var array<string, int> template key => index in $routes */
     private array $templates = [];
+    /** @var array<string, array<int, int>> template pattern (its shape, names aside) => indexes */
+    private array $shapes = [];
+    /**
+     * Set when the matched template isn't in the manifest but one template of the same shape is
+     * (parameters renamed since `init`): [matched template, manifest template], for a log line.
+     *
+     * @var array{0: string, 1: string}|null
+     */
+    public ?array $staleTemplate = null;
 
     public function __construct(?array $manifest)
     {
@@ -139,6 +148,7 @@ final class RouteRisks
         });
         foreach ($this->routes as $index => $route) {
             $this->templates[self::templateKey($route['path'])] ??= $index;
+            $this->shapes[$route['compiled']['pattern']][] = $index;
         }
 
         $strictCfg = $manifest['strict_inputs'] ?? null;
@@ -404,10 +414,11 @@ final class RouteRisks
             $optional = false;
             if (preg_match('/^(?:<(?:[^:>]+:)?([^>]+)>|\{\*?([^:}]+)(?::[^}]*)?\}|:([^\/?*]+)[?*]?)$/', $segment, $m) === 1) {
                 $name = ($m[1] ?? '') !== '' ? $m[1] : (($m[2] ?? '') !== '' ? $m[2] : ($m[3] ?? ''));
-                // Laravel's optional parameter, {id?}: the segment may be left out.
-                if (substr($name, -1) === '?') {
-                    $name = substr($name, 0, -1);
-                    $optional = true;
+                // Laravel's optional {id?}, Symfony's {page?1} (a default) and inline requirement
+                // {id<\d+>}: the name is id or page, and a ? segment may be left out.
+                if (preg_match('/^!?([A-Za-z0-9_]+)(?:<[^>]*>)?(\?.*)?$/', $name, $nm) === 1) {
+                    $optional = isset($nm[2]);
+                    $name = $nm[1];
                 }
             }
             if (preg_match('/^(?:<path:[^>]+>|\{\*?[^:}]+:(?:path|\.\*|\.\+)\}|\{\*[^}]+\}|:[^\/?*]+\*|\*\*)$/', $segment) === 1) {
@@ -629,6 +640,10 @@ final class RouteRisks
         $requestPath = $path !== '' ? $path : '/';
         if ($this->strict !== null && $route['complete'] && !self::isStrictExempt($requestPath, $this->strict['exempt'])) {
             $allow = $this->strict['allow'];
+            if ($this->matchedRoute !== null) {
+                // The framework that routed the request reads a form's _method (Laravel, Symfony).
+                $allow[] = '_method';
+            }
             foreach ($all as [$name, $_value, $_loc]) {
                 if (!self::routeReads($route, $method, $name) && !self::allowed($allow, $name)) {
                     return ['action' => 'unexpected', 'route' => $route['path'], 'input' => $name];
@@ -836,7 +851,17 @@ final class RouteRisks
         $uri = $this->matchedRoute['uri'] ?? null;
         if (is_string($uri) && $uri !== '') {
             $index = $this->templates[self::templateKey($uri)] ?? null;
-            return $index === null ? null : $this->routes[$index];
+            if ($index === null) {
+                // Parameters named differently in the manifest (a resource's ->parameters([...]),
+                // or a manifest from an older init): the one template of the same shape.
+                $same = $this->shapes[self::compileRoute(Exemptions::normalizePath($uri, false))['pattern']] ?? [];
+                if (count($same) !== 1) {
+                    return null;
+                }
+                $index = $same[0];
+                $this->staleTemplate = [$uri, $this->routes[$index]['path']];
+            }
+            return $this->routes[$index];
         }
         $path = $path !== '' ? $path : '/';
         foreach ($this->routes as $route) {
@@ -847,9 +872,15 @@ final class RouteRisks
         return null;
     }
 
-    private static function templateKey(string $template): string
+    /**
+     * A template's identity: normalized, with Symfony's inline requirements and defaults
+     * ({id<\d+>}, {page?1}) and Laravel's optional marker ({year?}) left out, since the router
+     * reports /orders/{id} for a route written /orders/{id<\d+>}.
+     */
+    public static function templateKey(string $template): string
     {
-        return Exemptions::normalizePath($template, false);
+        $key = preg_replace('/\{!?([A-Za-z0-9_]+)(?:<[^>]*>)?(?:\?[^}]*)?\}/', '{$1}', $template) ?? $template;
+        return Exemptions::normalizePath($key, false);
     }
 
     /**
@@ -874,9 +905,12 @@ final class RouteRisks
         if (!is_array($given)) {
             return null;
         }
+        // By name, or by position when the manifest names the parameter differently.
+        $positional = array_values($given);
         foreach ($route['compiled']['names'] as $index => $name) {
-            if (isset($given[$name]) && is_scalar($given[$name]) && (string) $given[$name] !== '') {
-                $out[$index] = [$name, (string) $given[$name], null];
+            $value = $given[$name] ?? $positional[$index] ?? null;
+            if (is_scalar($value) && (string) $value !== '') {
+                $out[$index] = [$name, (string) $value, null];
             }
         }
         return $out;

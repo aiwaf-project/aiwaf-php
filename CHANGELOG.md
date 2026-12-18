@@ -34,12 +34,21 @@ Runtime dependency: `nikic/php-parser`.
   applied, rather than another action's. `RouteRisks::review()` and `reviewFound()` take no
   request method, so they can't pick a handler and return `ambiguous` on such paths: use
   `reviewFoundMethod()`. `RouteSchemaPolicy::inspect()` is deprecated for the same reason.
-- **The route Laravel matched:** the middleware passes its template, routed method, domain,
-  action and raw parameters, and AIWAF uses that route's policy instead of choosing a template
-  from the path. Overlapping templates that Laravel separates by parameter constraints, optional
-  parameters (`{year?}`, also matched without a framework) and parameters spanning segments are
-  handled, and a POST with `_method=PUT` is validated and checked as PUT. `_method` is allowed
-  in strict mode.
+- **The route the framework matched:** Laravel's middleware and Symfony's subscriber pass the
+  matched route's template, routed method, action and raw parameters (Laravel also its domain),
+  and AIWAF uses that route's schema, risks and generated rate limit instead of choosing a
+  template from the path. Overlapping templates told apart by parameter constraints or
+  requirements, optional parameters (`{year?}`, `{page?1}`, also matched without a framework)
+  and parameters spanning segments are handled. When the manifest names a route's parameters
+  differently (a resource's `->parameters()`, an older `init`), the one template of the same
+  shape is used and `Route manifest out of date` is logged. A POST with `_method=PUT` is
+  validated and checked as PUT; body size, headers and form timing still see the request as
+  sent. `_method` is allowed in strict mode only on requests a framework routed. Symfony keeps
+  the route-name map in the router's cache directory (`aiwaf_route_templates.php`) outside
+  debug.
+- **Generated rate limits on templated routes:** limits `init` writes for a route such as
+  `/orders/{id}` now apply to its requests; they were compared with the path as a prefix and
+  never matched. They still only tighten the global limit by default.
 - **Controller identity:** a route's action is recorded with its fully qualified class
   (`App\Http\Controllers\Shop\OrderController::store`), resolving `use` imports and aliases,
   by `init`, Artisan and the Laravel middleware alike. Aliased controllers now get their schemas,

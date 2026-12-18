@@ -3,7 +3,12 @@ namespace AIWAF\Core;
 
 final class PathRulePolicy
 {
-    public static function bestRule(string $path, array $rules): ?array
+    /**
+     * The longest rule matching $path. A rule for a route template (a generated rule such as
+     * /orders/{id}) matches that route: the template the framework matched when $template is
+     * given, otherwise any path of the template's shape.
+     */
+    public static function bestRule(string $path, array $rules, ?string $template = null): ?array
     {
         $best = null;
         $bestLength = -1;
@@ -13,7 +18,11 @@ final class PathRulePolicy
             $prefix = $rule['PREFIX'] ?? $rule['prefix'] ?? null;
             $pattern = $prefix ?? $rule['PATH'] ?? $rule['path'] ?? null;
             if (!is_string($pattern) || $pattern === '') continue;
-            if ($prefix !== null) {
+            if (preg_match('/\{[^}]+\}/', $pattern) === 1) {
+                $matches = $template !== null
+                    ? RouteRisks::templateKey($pattern) === RouteRisks::templateKey($template)
+                    : preg_match(RouteRisks::compileRoute(Exemptions::normalizePath($pattern, false))['pattern'], $normalized) === 1;
+            } elseif ($prefix !== null) {
                 $match = Exemptions::normalizePath($pattern, true);
                 $matches = $normalized === rtrim($match, '/') || strpos($normalized, $match) === 0;
             } else {
@@ -46,7 +55,7 @@ final class PathRulePolicy
      *
      * @return array{0: int, 1: int, 2: int}
      */
-    public static function rateLimit(string $path, array $rules, int $max, int $window, int $flood, string $manifestMode = self::MANIFEST_LIMITS_TIGHTEN): array
+    public static function rateLimit(string $path, array $rules, int $max, int $window, int $flood, string $manifestMode = self::MANIFEST_LIMITS_TIGHTEN, ?string $template = null): array
     {
         // A rule you wrote wins over a generated one, even when the generated prefix is longer.
         $written = $generated = [];
@@ -59,11 +68,11 @@ final class PathRulePolicy
                 }
             }
         }
-        $rule = self::bestRule($path, $written);
+        $rule = self::bestRule($path, $written, $template);
         if ($rule !== null) {
             return self::limitsOf(self::rateValue($rule), $max, $window, $flood);
         }
-        $rule = self::bestRule($path, $generated);
+        $rule = self::bestRule($path, $generated, $template);
         if ($rule === null) {
             return [$max, $window, $flood];
         }

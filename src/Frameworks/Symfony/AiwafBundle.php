@@ -26,6 +26,13 @@ class AiwafBundle extends Bundle
             }
             if (!$container->hasDefinition(AiwafSubscriber::class)) {
                 $def = $container->register(AiwafSubscriber::class, AiwafSubscriber::class);
+                // The router, so the subscriber can pass the matched route's template.
+                if (class_exists(\Symfony\Component\DependencyInjection\Reference::class) && method_exists($def, 'setArguments')) {
+                    $def->setArguments([
+                        null,
+                        new \Symfony\Component\DependencyInjection\Reference('router', \Symfony\Component\DependencyInjection\ContainerInterface::NULL_ON_INVALID_REFERENCE),
+                    ]);
+                }
                 if (method_exists($def, 'addTag')) {
                     $def->addTag('kernel.event_subscriber');
                 }

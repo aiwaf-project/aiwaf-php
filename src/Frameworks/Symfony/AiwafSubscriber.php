@@ -15,13 +15,19 @@ class AiwafSubscriber implements EventSubscriberInterface
 {
     /** @var object|null */
     private $security;
+    /** @var object|null */
+    private $router;
+    /** @var array<string, string>|null route name => path template, per process */
+    private static ?array $templates = null;
 
     /**
      * @param object|null $security Optional Symfony Security or TokenStorageInterface instance
+     * @param object|null $router Optional router (RouterInterface), so AIWAF uses the matched route's template
      */
-    public function __construct($security = null)
+    public function __construct($security = null, $router = null)
     {
         $this->security = $security;
+        $this->router = $router;
     }
 
     public function onKernelRequest(RequestEvent $event): void
@@ -49,8 +55,96 @@ class AiwafSubscriber implements EventSubscriberInterface
             'method' => strtoupper((string) $request->getMethod()),
         ]);
 
+        $matched = $this->matchedRoute($request);
+        if ($matched !== null) {
+            $routeOptions['matched_route'] = $matched;
+        }
+
         $authenticated = $this->isAuthenticatedRequest($request);
         AIWAF::protect($authenticated, $routeMethods, $routeOptions);
+    }
+
+    /**
+     * The route Symfony matched (its path template, the method it routed by, controller and path
+     * parameters), so AIWAF uses that route's policy rather than choosing a template from the
+     * path: routes of the same shape told apart by requirements stay apart. Null without a router.
+     *
+     * @return array{uri: string, method: string, view: string, parameters: array<string, string>}|null
+     */
+    public function matchedRoute(Request $request): ?array
+    {
+        $name = $request->attributes->get('_route');
+        if (!is_string($name) || $name === '' || $this->router === null || !method_exists($this->router, 'getRouteCollection')) {
+            return null;
+        }
+        try {
+            self::$templates ??= $this->loadTemplates();
+        } catch (\Throwable $e) {
+            return null;
+        }
+        $template = self::$templates[$name] ?? null;
+        if ($template === null) {
+            return null;
+        }
+        $parameters = [];
+        foreach ((array) $request->attributes->get('_route_params', []) as $key => $value) {
+            if (is_string($key) && $key !== '' && $key[0] !== '_' && is_scalar($value)) {
+                $parameters[$key] = (string) $value;
+            }
+        }
+        $controller = $request->attributes->get('_controller');
+        return [
+            'uri' => $template,
+            'method' => strtoupper((string) $request->getMethod()),
+            'view' => is_string($controller) ? ltrim($controller, '\\') : '',
+            'parameters' => $parameters,
+        ];
+    }
+
+    /**
+     * Route name => path. Loading the route collection reads every route, so outside debug the
+     * map is kept in the router's cache directory, which cache:clear empties with the routes.
+     *
+     * @return array<string, string>
+     */
+    private function loadTemplates(): array
+    {
+        $file = null;
+        if (method_exists($this->router, 'getOption')) {
+            try {
+                $dir = $this->router->getOption('cache_dir');
+                $debug = (bool) $this->router->getOption('debug');
+            } catch (\Throwable $e) {
+                $dir = null;
+                $debug = true;
+            }
+            if (is_string($dir) && $dir !== '' && !$debug) {
+                $file = rtrim($dir, '/\\') . '/aiwaf_route_templates.php';
+            }
+        }
+        if ($file !== null && is_file($file)) {
+            $map = include $file;
+            if (is_array($map)) {
+                return $map;
+            }
+        }
+        $map = [];
+        foreach ($this->router->getRouteCollection()->all() as $routeName => $route) {
+            $map[(string) $routeName] = (string) $route->getPath();
+        }
+        if ($file !== null && (is_dir(dirname($file)) || @mkdir(dirname($file), 0777, true))) {
+            $tmp = $file . '.' . bin2hex(random_bytes(4));
+            if (@file_put_contents($tmp, '<?php return ' . var_export($map, true) . ';') !== false) {
+                @rename($tmp, $file);
+            }
+        }
+        return $map;
+    }
+
+    /** Forget the cached route templates (tests, or a worker that reloads its routes). */
+    public static function resetRouteTemplates(): void
+    {
+        self::$templates = null;
     }
 
     public function onKernelResponse(ResponseEvent $event): void
