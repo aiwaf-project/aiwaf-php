@@ -56,13 +56,23 @@ Run these from your project's root folder.
 
    For Laravel, the CLI reads the route files instead, without booting the app. It reads only the route files `bootstrap/app.php` (or a `RouteServiceProvider`) loads, with their API prefix, and follows `Route::prefix()` and `Route::group()` prefixes and resource routes, nested ones included. A route file it can't parse is read with a plain scan instead, with a warning. If `bootstrap/app.php` registers routes with `withRouting(using: ...)`, the CLI can't follow them without running the app: it warns and tells you to run `php artisan aiwaf:init`. Prefer Artisan when you can run it.
 
-   Run `init` again whenever routes change. To catch a deploy that changed routes without it, run this in CI:
+   Run `init` again whenever routes change or a controller reads other fields. To catch a deploy that changed routes without it, run this in CI:
 
    ```bash
    php artisan aiwaf:diagnose
    ```
 
-   It compares the manifest with the routes Laravel serves and exits with status 1 if any route is missing from the manifest, changed (methods, domain, controller action or parameter names) or no longer served, listing each one (`--json` reports them under `route_manifest`). It compares routes only: an action that now reads other inputs shows up when you rerun `init`, whose audit reads the code. A manifest that exists but can't be read also fails it; a missing manifest is a warning, not a failure.
+   It compares the manifest with the routes Laravel serves and exits with status 1 if any route is missing from the manifest, changed (methods, domain, controller action or parameter names) or no longer served, listing each one (`--json` reports them under `route_manifest`). A manifest that exists but can't be read also fails it.
+
+   A missing manifest is only a warning, since apps that don't use generated policies have none. If you deploy one, add `--require-manifest` so a deploy that leaves the file out fails too:
+
+   ```bash
+   php artisan aiwaf:diagnose --require-manifest
+   ```
+
+   These manifest checks are Laravel-only for now: Symfony's `bin/console aiwaf:diagnose` doesn't compare routes or accept `--require-manifest`. In `--json` output, `ok` is false whenever the command fails, manifest included, while `valid` covers the configuration only; `route_manifest.missing_routes` counts routes the manifest lacks, and a missing manifest file is `status: no_manifest`.
+
+   `diagnose` checks route registrations only. When a controller starts reading other fields, its route doesn't change, so `diagnose` still passes: rerun `init` whenever that happens too, since its audit reads the code.
 
    A stale manifest never blocks traffic. Routes it lacks, and routes now served by another action or a closure, get the general checks without the old route's schema or risk rules, and the request is logged as `Route manifest out of date`.
 

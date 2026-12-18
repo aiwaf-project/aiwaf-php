@@ -88,6 +88,7 @@ class TestLaravelStaleManifest extends TestCase
         [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']));
         $this->assertSame(0, $code, $out);
         $this->assertStringContainsString("matches Laravel's routes", $out);
+        $this->assertStringContainsString('Only route registrations are compared: run php artisan aiwaf:init again when a controller reads other fields.', $out);
         $this->assertStringContainsString('Configuration valid.', $out);
     }
 
@@ -124,7 +125,8 @@ class TestLaravelStaleManifest extends TestCase
         $this->assertSame(1, $code);
         $report = json_decode($json, true)['route_manifest'];
         $this->assertSame('stale', $report['status']);
-        $this->assertSame([1, 3, 1], [$report['missing'], $report['changed'], $report['removed']]);
+        $this->assertSame([1, 3, 1], [$report['missing_routes'], $report['changed_routes'], $report['removed_routes']]);
+        $this->assertSame([false, true], [json_decode($json, true)['ok'], json_decode($json, true)['valid']]);
         $this->assertSame(['/legacy', '/orders', '/orders/{id}', '/orders/{order}/refund', '/status'],
             array_column($report['routes'], 'path'));
     }
@@ -142,14 +144,34 @@ class TestLaravelStaleManifest extends TestCase
         $this->assertSame(0, $this->runCommand(new AiwafDiagnoseCommand(), $this->app($changed))[0]);
     }
 
-    public function testNoManifestOrNoRouterIsAWarningNotAFailure(): void
+    public function testNoManifestIsAWarningUnlessRequired(): void
     {
         [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']));
         $this->assertSame(0, $code, $out);
         $this->assertStringContainsString('No route manifest at ' . $this->dir . '/paths.json', $out);
         $this->assertStringContainsString('Run php artisan aiwaf:init to create it.', $out);
+        $this->assertStringContainsString('Configuration valid.', $out);
+
+        // --require-manifest: for CI on apps that deploy one, a missing file fails.
+        [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']), ['--require-manifest' => true]);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('Run php artisan aiwaf:init to create it and deploy it (--require-manifest).', $out);
+        $this->assertStringContainsString('Configuration valid, but the route manifest is missing.', $out);
+        [$code, $json] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']), ['--json' => true, '--require-manifest' => true]);
+        $this->assertSame(1, $code);
+        $payload = json_decode($json, true);
+        $this->assertSame(['no_manifest', true, false], [$payload['route_manifest']['status'], $payload['route_manifest']['required'], $payload['ok']]);
+        [$code, $json] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']), ['--json' => true]);
+        $this->assertSame(0, $code);
+        $this->assertFalse(json_decode($json, true)['route_manifest']['required']);
 
         $this->init();
+        [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']), ['--require-manifest' => true]);
+        $this->assertSame(0, $code, $out);
+        $this->assertStringContainsString('Configuration valid.', $out);
+        // Nothing to compare with is still not a failure: the manifest is there.
+        [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app(null), ['--require-manifest' => true]);
+        $this->assertSame(0, $code, $out);
         [$code, $out] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app(null));
         $this->assertSame(0, $code, $out);
         $this->assertStringContainsString('Route manifest not checked: no router is bound.', $out);
@@ -240,7 +262,9 @@ class TestLaravelStaleManifest extends TestCase
         $this->assertStringNotContainsString('No route manifest', $out);
         [$code, $json] = $this->runCommand(new AiwafDiagnoseCommand(), $this->app([self::class, 'deployed']), ['--json' => true]);
         $this->assertSame(1, $code);
-        $this->assertSame('unreadable', json_decode($json, true)['route_manifest']['status']);
+        $payload = json_decode($json, true);
+        $this->assertSame('unreadable', $payload['route_manifest']['status']);
+        $this->assertSame([true, false], [$payload['telemetry']['manifest']['exists'], $payload['telemetry']['manifest']['readable']]);
 
         // Valid JSON with no routes: every route Laravel serves is missing from it.
         file_put_contents($this->dir . '/paths.json', '{"rules": []}');

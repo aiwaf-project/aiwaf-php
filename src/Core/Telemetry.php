@@ -75,7 +75,9 @@ final class Telemetry
             'strict_inputs' => (bool) $config->get('route_schema.strict_inputs', false),
             'manifest' => [
                 'path' => $manifestPath,
-                'exists' => $manifest !== null,
+                'exists' => is_file(PathManifest::resolvePath($manifestPath)),
+                // False for a file that isn't valid JSON or is over 2 MB: AIWAF runs without it.
+                'readable' => $manifest !== null,
                 'framework' => $manifest['framework'] ?? null,
                 'routes_count' => is_array($manifest['routes'] ?? null) ? count($manifest['routes']) : 0,
                 'policy_hash' => $manifest['policy_hash'] ?? null,

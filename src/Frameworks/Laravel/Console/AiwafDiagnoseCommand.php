@@ -10,7 +10,9 @@ use Illuminate\Console\Command;
 
 class AiwafDiagnoseCommand extends Command
 {
-    protected $signature = 'aiwaf:diagnose {--json : Emit JSON diagnostics}';
+    protected $signature = 'aiwaf:diagnose
+        {--json : Emit JSON diagnostics}
+        {--require-manifest : Fail when there is no route manifest (for CI on apps that deploy one)}';
     protected $description = 'Validate AIWAF runtime configuration, compare the route manifest with Laravel\'s routes, and print storage/backend diagnostics';
 
     /** At most this many route differences are printed; --json lists them all. */
@@ -20,14 +22,19 @@ class AiwafDiagnoseCommand extends Command
     {
         $runtime = Config::toRuntimeConfig();
         $errors = $runtime->validate();
-        $routes = $this->routeManifestCheck((string) $runtime->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH));
-        // An unreadable manifest switches route schemas off just as a stale one leaves routes out.
-        $stale = in_array($routes['status'], ['stale', 'unreadable'], true);
+        $routes = $this->routeManifestCheck((string) $runtime->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH), (bool) $this->option('require-manifest'));
+        // An unreadable manifest switches route schemas off just as a stale one leaves routes out;
+        // a missing one does too, which fails only when it's required (apps that don't use
+        // generated policies have none).
+        $manifestFailed = in_array($routes['status'], ['stale', 'unreadable'], true)
+            || ($routes['required'] && $routes['status'] === 'no_manifest');
         $payload = [
             'profile' => $runtime->get('profile'),
             'storage_backend' => $runtime->get('storage.backend'),
             'rate_limit_backend' => $runtime->get('rate_limiting.backend'),
             'logging_middleware_enabled' => $runtime->get('logging_middleware.enabled'),
+            // valid covers the configuration; ok also covers the route manifest, like the exit status.
+            'ok' => $errors === [] && !$manifestFailed,
             'valid' => $errors === [],
             'errors' => $errors,
             'route_manifest' => $routes,
@@ -47,18 +54,20 @@ class AiwafDiagnoseCommand extends Command
             foreach ($errors as $err) {
                 $this->error($err);
             }
-            if ($errors === [] && !$stale) {
+            if ($errors === [] && !$manifestFailed) {
                 $this->info('Configuration valid.');
             } elseif ($errors === []) {
-                $this->error($routes['status'] === 'unreadable'
-                    ? 'Configuration valid, but the route manifest can\'t be read.'
-                    : 'Configuration valid, but the route manifest is out of date.');
+                $this->error('Configuration valid, but the route manifest ' . ([
+                    'unreadable' => 'can\'t be read.',
+                    'no_manifest' => 'is missing.',
+                ][$routes['status']] ?? 'is out of date.'));
             }
         }
 
-        // A stale or unreadable manifest fails the command (for CI and deploy checks) but changes nothing at
-        // runtime: requests on routes the manifest doesn't match get the general checks.
-        return $errors === [] && !$stale ? 0 : 1;
+        // A stale, unreadable or (with --require-manifest) missing manifest fails the command, for
+        // CI and deploy checks, but changes nothing at runtime: requests on routes the manifest
+        // doesn't match get the general checks.
+        return $errors === [] && !$manifestFailed ? 0 : 1;
     }
 
     /**
@@ -68,11 +77,14 @@ class AiwafDiagnoseCommand extends Command
      * manifest AIWAF can load), no_manifest, or no_router / no_routes (nothing to compare with:
      * `aiwaf:init` then reads the route files instead).
      *
-     * @return array{status: string, path: string, missing: int, changed: int, removed: int, routes: array<int, array{kind: string, path: string, detail: string}>}
+     * required: --require-manifest, so no_manifest fails. The counts are of routes, not files: a
+     * missing manifest is status no_manifest.
+     *
+     * @return array{status: string, path: string, required: bool, missing_routes: int, changed_routes: int, removed_routes: int, routes: array<int, array{kind: string, path: string, detail: string}>}
      */
-    private function routeManifestCheck(string $manifestPath): array
+    private function routeManifestCheck(string $manifestPath, bool $required): array
     {
-        $result = ['status' => 'current', 'path' => $manifestPath, 'missing' => 0, 'changed' => 0, 'removed' => 0, 'routes' => []];
+        $result = ['status' => 'current', 'path' => $manifestPath, 'required' => $required, 'missing_routes' => 0, 'changed_routes' => 0, 'removed_routes' => 0, 'routes' => []];
         if (!is_file(PathManifest::resolvePath($manifestPath))) {
             $result['status'] = 'no_manifest';
             return $result;
@@ -90,7 +102,7 @@ class AiwafDiagnoseCommand extends Command
         $manifestRoutes = $manifest['routes'] ?? [];
         $issues = PathManifest::compareRoutes(is_array($manifestRoutes) ? $manifestRoutes : [], $live);
         foreach ($issues as $issue) {
-            $result[$issue['kind']]++;
+            $result[$issue['kind'] . '_routes']++;
         }
         $result['routes'] = $issues;
         if ($issues !== []) {
@@ -115,17 +127,23 @@ class AiwafDiagnoseCommand extends Command
             return;
         }
         if ($routes['status'] === 'no_manifest') {
-            $this->warn("No route manifest at $path: route schemas and generated per-route limits are off. Run php artisan aiwaf:init to create it.");
+            $message = "No route manifest at $path: route schemas and generated per-route limits are off. Run php artisan aiwaf:init to create it";
+            if ($routes['required']) {
+                $this->error($message . ' and deploy it (--require-manifest).');
+            } else {
+                $this->warn($message . '.');
+            }
             return;
         }
         if ($routes['status'] === 'current') {
             $this->line("Route manifest: $path matches Laravel's routes.");
+            $this->line('Only route registrations are compared: run php artisan aiwaf:init again when a controller reads other fields.');
             return;
         }
         $counts = [];
         foreach (['missing', 'changed', 'removed'] as $kind) {
-            if ($routes[$kind] > 0) {
-                $counts[] = $routes[$kind] . ' ' . $kind;
+            if ($routes[$kind . '_routes'] > 0) {
+                $counts[] = $routes[$kind . '_routes'] . ' ' . $kind;
             }
         }
         $this->error("Route manifest out of date: $path differs from Laravel's routes (" . implode(', ', $counts) . ').');

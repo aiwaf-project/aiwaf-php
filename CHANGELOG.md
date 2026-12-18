@@ -37,9 +37,13 @@ Runtime dependency: `nikic/php-parser`.
 - **Stale manifest check:** `php artisan aiwaf:diagnose` compares `.aiwaf/paths.json` with the
   routes Laravel serves and fails (exit status 1) when a route is missing, changed (methods,
   domain, controller action, parameter names) or removed, listing each and telling you to rerun
-  `php artisan aiwaf:init`; `--json` adds `route_manifest`. It no longer prints
+  `php artisan aiwaf:init`; `--json` adds `route_manifest` and `ok` (false whenever the command
+  fails; `valid` still covers the configuration only), and the telemetry manifest entry gains
+  `readable`, with `exists` now true for a file that is there but can't be read. It no longer prints
   `Configuration valid.` alone over an out-of-date manifest. A manifest that can't be read (not
-  valid JSON, or over 2 MB) also fails it; a missing manifest is a warning. At runtime nothing is
+  valid JSON, or over 2 MB) also fails it; a missing manifest is a warning, or a failure with
+  `--require-manifest` (for CI on apps that deploy one). Only route registrations are compared:
+  rerun `aiwaf:init` when a controller reads other fields. At runtime nothing is
   blocked for it: a route now served by another action or a closure is checked without the old
   action's schema and risk rules, and logged as `Route manifest out of date`. Symfony invokable
   controllers (named by their class alone) match their `::__invoke` manifest entries.
