@@ -36,13 +36,7 @@ final class InputSchema
         }
 
         if ($framework === 'auto') {
-            if (is_dir($root . '/routes') && file_exists($root . '/artisan')) {
-                $framework = 'laravel';
-            } elseif (is_dir($root . '/src') && (is_dir($root . '/config/routes') || file_exists($root . '/symfony.lock'))) {
-                $framework = 'symfony';
-            } else {
-                $framework = 'php';
-            }
+            $framework = self::detectFramework($root);
         }
 
         $routes = [];
@@ -50,6 +44,8 @@ final class InputSchema
             $routes = self::discoverLaravelRoutes($root);
         } elseif ($framework === 'symfony') {
             $routes = self::discoverSymfonyRoutes($root);
+        } elseif ($framework === 'wordpress') {
+            $routes = self::discoverWordPressRoutes($root);
         } else {
             // Try framework files if present, then plain PHP entry scripts.
             $routes = array_merge(
@@ -59,6 +55,195 @@ final class InputSchema
             );
         }
 
+        return $routes;
+    }
+
+    public static function detectFramework(string $root): string
+    {
+        if (is_dir($root . '/routes') && (is_file($root . '/artisan') || (glob($root . '/routes/*.php') ?: []) !== [])) {
+            return 'laravel';
+        }
+        if (is_dir($root . '/src') && (is_dir($root . '/config/routes') || is_file($root . '/symfony.lock'))) {
+            return 'symfony';
+        }
+        return self::looksLikeWordPress($root) ? 'wordpress' : 'php';
+    }
+
+    private static function looksLikeWordPress(string $root): bool
+    {
+        if (is_file($root . '/wp-load.php') || is_dir($root . '/wp-content')
+            || (is_file($root . '/functions.php') && is_file($root . '/style.css'))) {
+            return true;
+        }
+        foreach (glob($root . '/*.php') ?: [] as $file) {
+            $header = @file_get_contents($file, false, null, 0, 8192);
+            if (is_string($header) && preg_match('/Plugin Name\s*:/i', $header) === 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Discover literal register_rest_route() registrations in a plugin or theme source tree. */
+    private static function discoverWordPressRoutes(string $root): array
+    {
+        if (!class_exists(\PhpParser\ParserFactory::class)) {
+            return [];
+        }
+        $factory = new \PhpParser\ParserFactory();
+        $parser = method_exists($factory, 'createForNewestSupportedVersion')
+            ? $factory->createForNewestSupportedVersion()
+            : $factory->create(\PhpParser\ParserFactory::PREFER_PHP7);
+        $routes = [];
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveCallbackFilterIterator(
+            new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+            static fn (\SplFileInfo $item): bool => !$item->isDir() || !in_array($item->getFilename(), ['vendor', 'node_modules', 'tests', '.git'], true)
+        ));
+        $finder = new \PhpParser\NodeFinder();
+        foreach ($iterator as $file) {
+            if (!$file instanceof \SplFileInfo || !$file->isFile() || !str_ends_with(strtolower($file->getFilename()), '.php')) {
+                continue;
+            }
+            $code = @file_get_contents($file->getPathname());
+            if (!is_string($code) || !str_contains($code, 'register_rest_route')) {
+                continue;
+            }
+            try {
+                $stmts = $parser->parse($code);
+            } catch (\Throwable $error) {
+                self::$warnings[] = 'Could not parse ' . $file->getPathname() . '; WordPress REST routes in it were skipped.';
+                continue;
+            }
+            if (!is_array($stmts)) {
+                continue;
+            }
+            $imports = self::importsOf($code);
+            foreach ($finder->findInstanceOf($stmts, \PhpParser\Node\Expr\FuncCall::class) as $call) {
+                if (!$call->name instanceof \PhpParser\Node\Name || strtolower($call->name->getLast()) !== 'register_rest_route') {
+                    continue;
+                }
+                $args = $call->getArgs();
+                if (count($args) < 3 || !$args[0]->value instanceof \PhpParser\Node\Scalar\String_
+                    || !$args[1]->value instanceof \PhpParser\Node\Scalar\String_ || !$args[2]->value instanceof \PhpParser\Node\Expr\Array_) {
+                    self::$warnings[] = 'Could not statically resolve a WordPress REST route in ' . $file->getPathname() . ':' . $call->getStartLine();
+                    continue;
+                }
+                $namespace = trim($args[0]->value->value, '/');
+                $route = trim($args[1]->value->value, '/');
+                $route = preg_replace('/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>[^)]*\)/', '{$1}', $route) ?? $route;
+                $path = '/wp-json/' . $namespace . ($route !== '' ? '/' . $route : '');
+                $configs = $args[2]->value->items;
+                $isList = isset($configs[0]) && $configs[0]?->key === null;
+                $options = $isList ? array_map(static fn ($item) => $item?->value, $configs) : [$args[2]->value];
+                foreach ($options as $option) {
+                    if (!$option instanceof \PhpParser\Node\Expr\Array_) {
+                        continue;
+                    }
+                    $methods = [];
+                    $view = '';
+                    foreach ($option->items as $item) {
+                        if ($item === null || !$item->key instanceof \PhpParser\Node\Scalar\String_) {
+                            continue;
+                        }
+                        if ($item->key->value === 'methods') {
+                            $methods = self::wordPressMethods($item->value);
+                        } elseif ($item->key->value === 'callback') {
+                            $view = self::wordPressCallback($item->value, $imports);
+                        }
+                    }
+                    $inferred = $methods === [];
+                    if ($inferred) {
+                        $methods = PathManifest::ALL_METHODS;
+                    }
+                    [$norm, $entry] = PathManifest::buildRouteEntry($path, $methods, $view);
+                    if ($inferred) {
+                        $entry['methods_inferred'] = true;
+                    }
+                    self::mergeRouteEntry($routes, $norm, $entry);
+                }
+            }
+        }
+        return $routes;
+    }
+
+    /** @return array<int, string> */
+    private static function wordPressMethods(\PhpParser\Node\Expr $value): array
+    {
+        if ($value instanceof \PhpParser\Node\Expr\Array_) {
+            $methods = [];
+            foreach ($value->items as $item) {
+                if ($item !== null) {
+                    $methods = array_merge($methods, self::wordPressMethods($item->value));
+                }
+            }
+            return array_values(array_unique($methods));
+        }
+        if ($value instanceof \PhpParser\Node\Expr\ClassConstFetch && $value->name instanceof \PhpParser\Node\Identifier) {
+            return match (strtoupper($value->name->toString())) {
+                'READABLE' => ['GET'], 'CREATABLE' => ['POST'],
+                'EDITABLE' => ['POST', 'PUT', 'PATCH'], 'DELETABLE' => ['DELETE'],
+                'ALLMETHODS' => PathManifest::ALL_METHODS,
+                default => [],
+            };
+        }
+        if ($value instanceof \PhpParser\Node\Scalar\String_) {
+            return array_values(array_filter(array_map('strtoupper', preg_split('/[\s,|]+/', $value->value) ?: [])));
+        }
+        return [];
+    }
+
+    /** @param array<string, string> $imports */
+    private static function wordPressCallback(\PhpParser\Node\Expr $value, array $imports): string
+    {
+        if ($value instanceof \PhpParser\Node\Scalar\String_) {
+            return str_replace('@', '::', $value->value);
+        }
+        if (!$value instanceof \PhpParser\Node\Expr\Array_ || count($value->items) < 2) {
+            return '';
+        }
+        $class = $value->items[0]?->value;
+        $method = $value->items[1]?->value;
+        if (!$method instanceof \PhpParser\Node\Scalar\String_) {
+            return '';
+        }
+        if ($class instanceof \PhpParser\Node\Expr\ClassConstFetch && $class->class instanceof \PhpParser\Node\Name) {
+            $raw = $class->class->toString();
+            $parts = explode('\\', $raw);
+            $first = strtolower(array_shift($parts));
+            $resolved = isset($imports[$first]) ? $imports[$first] . ($parts !== [] ? '\\' . implode('\\', $parts) : '') : $raw;
+            return ltrim($resolved, '\\') . '::' . $method->value;
+        }
+        return '';
+    }
+
+    /** Read Symfony's registered routes, including YAML/PHP configuration and service routes. */
+    public static function discoverSymfonyRouter(object $router): array
+    {
+        if (!method_exists($router, 'getRouteCollection')) {
+            return [];
+        }
+        $collection = $router->getRouteCollection();
+        if (!is_object($collection) || !method_exists($collection, 'all')) {
+            return [];
+        }
+        $routes = [];
+        foreach ($collection->all() as $route) {
+            if (!is_object($route) || !method_exists($route, 'getPath') || !method_exists($route, 'getMethods')) {
+                continue;
+            }
+            $path = (string) $route->getPath();
+            $declared = array_values(array_filter(array_map('strval', (array) $route->getMethods())));
+            $methods = $declared === [] ? PathManifest::ALL_METHODS : $declared;
+            $view = method_exists($route, 'getDefault') ? $route->getDefault('_controller') : '';
+            if (!is_string($view)) {
+                $view = '';
+            }
+            $view = str_replace('@', '::', ltrim($view, '\\'));
+            [$norm, $entry] = PathManifest::buildRouteEntry($path, $methods, $view);
+            $host = method_exists($route, 'getHost') ? (string) $route->getHost() : '';
+            $entry['handlers'] = PathManifest::addHandler([], $host, $methods, $view);
+            self::mergeRouteEntry($routes, $norm, $entry);
+        }
         return $routes;
     }
 
@@ -161,8 +346,23 @@ final class InputSchema
                 continue;
             }
             $code = @file_get_contents($file->getPathname());
-            if ($code === false || strpos($code, '#[Route') === false) {
+            if ($code === false || strpos($code, '#[') === false) {
                 continue;
+            }
+            if (class_exists(\PhpParser\ParserFactory::class)) {
+                try {
+                    $factory = new \PhpParser\ParserFactory();
+                    $parser = method_exists($factory, 'createForNewestSupportedVersion')
+                        ? $factory->createForNewestSupportedVersion()
+                        : $factory->create(\PhpParser\ParserFactory::PREFER_PHP7);
+                    $stmts = $parser->parse($code);
+                    if (is_array($stmts)) {
+                        self::symfonyAstRoutes($stmts, $routes);
+                        continue;
+                    }
+                } catch (\Throwable $error) {
+                    self::$warnings[] = 'Could not parse ' . $file->getPathname() . '; Symfony routes were found by a plain scan.';
+                }
             }
             $className = '';
             if (preg_match('/\bclass\s+([A-Za-z0-9_]+)/', $code, $cm) === 1) {
@@ -183,16 +383,98 @@ final class InputSchema
                     $attrs = $m[2];
                     $fn = $m[3];
                     $methods = [];
-                    if (preg_match('/methods\s*:\s*\[([^\]]+)\]/i', $attrs, $mm) === 1) {
+                    $declaredMethods = preg_match('/methods\s*:\s*\[([^\]]+)\]/i', $attrs, $mm) === 1;
+                    if ($declaredMethods) {
                         preg_match_all('/[\'"]([A-Za-z]+)[\'"]/', $mm[1], $mList);
                         $methods = array_map('strtoupper', $mList[1] ?? []);
                     }
                     if ($methods === []) {
-                        $methods = ['GET'];
+                        $methods = PathManifest::ALL_METHODS;
                     }
                     $view = $className !== '' ? $className . '::' . $fn : $fn;
                     [$norm, $entry] = PathManifest::buildRouteEntry($rawPath, $methods, $view);
                     self::mergeRouteEntry($routes, $norm, $entry);
+                }
+            }
+        }
+        return $routes;
+    }
+
+    /** @param array<int, \PhpParser\Node> $stmts @param array<string, array<string, mixed>> $routes */
+    private static function symfonyAstRoutes(array $stmts, array &$routes): bool
+    {
+        $found = false;
+        $walk = static function (array $nodes, string $namespace) use (&$walk, &$routes, &$found): void {
+            foreach ($nodes as $node) {
+                if ($node instanceof \PhpParser\Node\Stmt\Namespace_) {
+                    $walk($node->stmts ?? [], $node->name?->toString() ?? '');
+                    continue;
+                }
+                if (!$node instanceof \PhpParser\Node\Stmt\Class_ || $node->name === null) {
+                    continue;
+                }
+                $class = ($namespace !== '' ? $namespace . '\\' : '') . $node->name->toString();
+                $prefixes = self::symfonyRouteAttributes($node->attrGroups);
+                $hasMethodRoutes = false;
+                foreach ($node->getMethods() as $method) {
+                    foreach (self::symfonyRouteAttributes($method->attrGroups) as $route) {
+                        $hasMethodRoutes = true;
+                        $prefix = $prefixes[0]['path'] ?? '';
+                        $path = '/' . trim($prefix . '/' . ltrim($route['path'], '/'), '/');
+                        $declared = $route['methods'] !== [];
+                        $methods = $declared ? $route['methods'] : ($prefixes[0]['methods'] ?? []);
+                        if ($methods === []) {
+                            $methods = PathManifest::ALL_METHODS;
+                        }
+                        [$norm, $entry] = PathManifest::buildRouteEntry($path, $methods, $class . '::' . $method->name->toString());
+                        self::mergeRouteEntry($routes, $norm, $entry);
+                        $found = true;
+                    }
+                }
+                if (!$hasMethodRoutes && $prefixes !== []) {
+                    foreach ($node->getMethods() as $method) {
+                        if (strtolower($method->name->toString()) !== '__invoke') {
+                            continue;
+                        }
+                        foreach ($prefixes as $route) {
+                            $methods = $route['methods'] !== [] ? $route['methods'] : PathManifest::ALL_METHODS;
+                            [$norm, $entry] = PathManifest::buildRouteEntry($route['path'], $methods, $class . '::__invoke');
+                            self::mergeRouteEntry($routes, $norm, $entry);
+                            $found = true;
+                        }
+                    }
+                }
+            }
+        };
+        $walk($stmts, '');
+        return $found;
+    }
+
+    /** @param array<int, \PhpParser\Node\AttributeGroup> $groups @return array<int, array{path:string, methods:array<int, string>}> */
+    private static function symfonyRouteAttributes(array $groups): array
+    {
+        $routes = [];
+        foreach ($groups as $group) {
+            foreach ($group->attrs as $attribute) {
+                if (strtolower($attribute->name->getLast()) !== 'route') {
+                    continue;
+                }
+                $path = '';
+                $methods = [];
+                foreach ($attribute->args as $arg) {
+                    $name = $arg->name?->toString();
+                    if (($name === null || $name === 'path') && $arg->value instanceof \PhpParser\Node\Scalar\String_) {
+                        $path = $arg->value->value;
+                    } elseif ($name === 'methods' && $arg->value instanceof \PhpParser\Node\Expr\Array_) {
+                        foreach ($arg->value->items as $item) {
+                            if ($item !== null && $item->value instanceof \PhpParser\Node\Scalar\String_) {
+                                $methods[] = strtoupper($item->value->value);
+                            }
+                        }
+                    }
+                }
+                if ($path !== '') {
+                    $routes[] = ['path' => $path, 'methods' => $methods];
                 }
             }
         }
@@ -216,6 +498,7 @@ final class InputSchema
             }
             $rel = '/' . ltrim(str_replace($root, '', $file), DIRECTORY_SEPARATOR);
             [$norm, $entry] = PathManifest::buildRouteEntry($rel, ['GET', 'POST'], $base);
+            $entry['methods_inferred'] = true;
             self::mergeRouteEntry($routes, $norm, $entry);
         }
         return $routes;
@@ -253,6 +536,9 @@ final class InputSchema
             $entry['handlers'] = $handlers;
             $routes[$path] = $entry;
             return;
+        }
+        if (!empty($entry['methods_inferred'])) {
+            $routes[$path]['methods_inferred'] = true;
         }
         $routes[$path]['methods'] = array_values(array_unique(array_merge(
             (array) ($routes[$path]['methods'] ?? []),
@@ -330,6 +616,9 @@ final class InputSchema
                     $schema = $schemaFor((string) ($handler['view'] ?? ''));
                     if ($schema !== null) {
                         self::applySchema($handler, $schema);
+                        if (!empty($handler['methods_inferred'])) {
+                            $entry['methods_inferred'] = true;
+                        }
                     }
                 }
                 unset($handler);
@@ -364,6 +653,7 @@ final class InputSchema
         }
         if (!empty($schema['inferred_methods']) && is_array($schema['inferred_methods'])) {
             $target['inferred_methods'] = $schema['inferred_methods'];
+            $target['methods_inferred'] = true;
         }
         if (!empty($schema['request_declarations']) && is_array($schema['request_declarations'])) {
             $target['request_declarations'] = $schema['request_declarations'];

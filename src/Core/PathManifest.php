@@ -27,7 +27,7 @@ class PathManifest
      */
     const HANDLER_SCHEMA_FIELDS = [
         'inputs', 'inputs_complete', 'inputs_incomplete', 'inputs_by_method', 'inputs_types_by_method',
-        'inputs_types_by_location', 'inputs_nested', 'inferred_methods', 'request_declarations',
+        'inputs_types_by_location', 'inputs_nested', 'inferred_methods', 'methods_inferred', 'request_declarations',
     ];
 
     /** The host of a handler whose route domain is computed at runtime and couldn't be read. */
@@ -785,7 +785,7 @@ class PathManifest
     public static function computePolicyHash(array $manifest): string
     {
         $policyFields = [
-            'methods', 'implicit_methods', 'protections', 'injection_risks', 'inputs', 'handlers',
+            'methods', 'methods_inferred', 'implicit_methods', 'protections', 'injection_risks', 'inputs', 'handlers',
             'inputs_complete', 'inputs_by_method', 'inputs_types_by_method',
             'inputs_types_by_location', 'inputs_nested', 'inputs_lists_by_method',
         ];
@@ -904,7 +904,7 @@ class PathManifest
                 if (self::hasSeparateHandlers($data)) {
                     foreach ($data['handlers'] as &$handler) {
                         foreach (self::HANDLER_SCHEMA_FIELDS as $field) {
-                            if ($field !== 'inferred_methods' && $field !== 'request_declarations') {
+                            if ($field !== 'inferred_methods' && $field !== 'methods_inferred' && $field !== 'request_declarations') {
                                 unset($handler[$field]);
                             }
                         }

@@ -62,6 +62,7 @@ final class InjectionAnalysis
         $analyzed = [];
         $errors = [];
         $parsedFiles = [];
+        $sourceLines = [];
 
         foreach ($files as $file) {
             $size = @filesize($file);
@@ -88,6 +89,7 @@ final class InjectionAnalysis
                 'file' => self::relativePath($root, $file),
                 'stmts' => $stmts,
             ];
+            $sourceLines[self::relativePath($root, $file)] = preg_split('/\r?\n/', $code) ?: [];
         }
 
         $projectIndex = ProjectIndex::build($parsedFiles);
@@ -105,7 +107,28 @@ final class InjectionAnalysis
             }
         }
 
-        return [
+        $suppressed = 0;
+        $findings = array_values(array_filter($findings, static function (array $finding) use ($sourceLines, &$suppressed): bool {
+            $lines = $sourceLines[(string) ($finding['file'] ?? '')] ?? [];
+            $sink = strtolower((string) ($finding['sink'] ?? ''));
+            $line = (int) ($finding['line'] ?? 0);
+            foreach ([$line, $line - 1] as $number) {
+                if ($number < 1 || !isset($lines[$number - 1])) {
+                    continue;
+                }
+                if (preg_match('/aiwaf[:-]\s*ignore(?:\[([a-z_,\s]+)\])?/i', $lines[$number - 1], $match) !== 1) {
+                    continue;
+                }
+                $kinds = isset($match[1]) ? array_map('trim', explode(',', strtolower($match[1]))) : [];
+                if ($kinds === [] || in_array($sink, $kinds, true)) {
+                    $suppressed++;
+                    return false;
+                }
+            }
+            return true;
+        }));
+
+        $report = [
             'schema_version' => self::SCHEMA_VERSION,
             'root' => $root,
             'files_scanned' => count($files),
@@ -116,6 +139,10 @@ final class InjectionAnalysis
             'analyzed' => $analyzed,
             'errors' => $errors,
         ];
+        if ($suppressed > 0) {
+            $report['suppressed'] = $suppressed;
+        }
+        return $report;
     }
 
     /**
@@ -165,6 +192,9 @@ final class InjectionAnalysis
                 (string) ($f['source'] ?? ''),
                 (string) ($f['function'] ?? '')
             );
+        }
+        if (!empty($report['suppressed'])) {
+            $lines[] = "Left out {$report['suppressed']} marked with an aiwaf: ignore comment.";
         }
         return implode("\n", $lines);
     }
@@ -297,7 +327,8 @@ final class InjectionAnalysis
                 $project,
                 $scope['class'] ?? null,
                 false,
-                $scope['attr_groups'] ?? []
+                $scope['attr_groups'] ?? [],
+                $scope['doc'] ?? ''
             );
             $res = $analyzer->run();
             // The fully qualified action (App\Http\Controllers\Shop\OrderController::store)
@@ -346,6 +377,7 @@ final class InjectionAnalysis
                         'params' => $node->params,
                         'stmts' => $node->stmts ?? [],
                         'attr_groups' => $node->attrGroups,
+                        'doc' => $node->getDocComment()?->getText() ?? '',
                     ];
                 } elseif ($node instanceof Node\Stmt\Function_) {
                     $scopes[] = [
@@ -355,6 +387,7 @@ final class InjectionAnalysis
                         'params' => $node->params,
                         'stmts' => $node->stmts,
                         'attr_groups' => $node->attrGroups,
+                        'doc' => $node->getDocComment()?->getText() ?? '',
                     ];
                 } elseif ($classPrefix === '') {
                     $topStmts[] = $node;
@@ -439,6 +472,8 @@ final class ScopeAnalyzer
     private bool $returnsRequestTaint = false;
     /** @var array<int, Node\AttributeGroup> */
     private array $attrGroups = [];
+    private string $doc = '';
+    private bool $declaredIncomplete = false;
 
     /**
      * @param array<int, Node\Param> $params
@@ -453,7 +488,8 @@ final class ScopeAnalyzer
         ?ProjectIndex $project = null,
         ?string $currentClass = null,
         bool $summaryMode = false,
-        array $attrGroups = []
+        array $attrGroups = [],
+        string $doc = ''
     ) {
         $this->file = $file;
         $this->function = $function;
@@ -463,6 +499,7 @@ final class ScopeAnalyzer
         $this->currentClass = $currentClass;
         $this->summaryMode = $summaryMode;
         $this->attrGroups = $attrGroups;
+        $this->doc = $doc;
     }
 
     /**
@@ -530,6 +567,39 @@ final class ScopeAnalyzer
             $typeRaw = $param->type instanceof Node\Name ? $param->type->toString() : $typeName;
             $short = $param->type instanceof Node\Name ? strtolower($param->type->getLast()) : $typeName;
 
+            $mapped = false;
+            foreach ($param->attrGroups as $group) {
+                foreach ($group->attrs as $attribute) {
+                    $map = strtolower($attribute->name->getLast());
+                    if (!in_array($map, ['maprequestpayload', 'mapquerystring', 'mapqueryparameter'], true)) {
+                        continue;
+                    }
+                    $mapped = true;
+                    $location = $map === 'maprequestpayload' ? 'body' : 'query';
+                    if ($map === 'mapqueryparameter') {
+                        $field = $name;
+                        foreach ($attribute->args as $arg) {
+                            if ($arg->name?->toString() === 'key' && $arg->value instanceof Node\Scalar\String_) {
+                                $field = $arg->value->value;
+                            }
+                        }
+                        $this->recordInputRead($field, self::phpTypeToInputKind($short), $location);
+                    } else {
+                        $dto = $this->project?->getSymfonyDtoSchema($typeRaw, $this->file);
+                        if ($dto === null) {
+                            $this->incomplete[] = ['code' => 'unresolved_dto', 'detail' => $typeRaw];
+                        } else {
+                            foreach ($dto as $field => $kind) {
+                                $this->recordInputRead($field, $kind, $location);
+                            }
+                        }
+                    }
+                }
+            }
+            if ($mapped) {
+                continue;
+            }
+
             if ($this->project !== null && $typeRaw !== '') {
                 $formRules = $this->project->getFormRequestSchema($typeRaw, $this->file);
                 if ($formRules !== null) {
@@ -542,7 +612,7 @@ final class ScopeAnalyzer
                 }
             }
 
-            if (in_array($name, ['request', 'req'], true) || in_array($short, ['request', 'httprequest'], true)) {
+            if (in_array($name, ['request', 'req'], true) || in_array($short, ['request', 'httprequest', 'wp_rest_request'], true)) {
                 $this->requestVarNames[] = $name;
                 continue;
             }
@@ -556,6 +626,7 @@ final class ScopeAnalyzer
         }
 
         $this->walkStatements($this->stmts);
+        $this->readDeclaredInputs();
 
         $inferredMethods = MethodInference::inferFromAst($this->params, $this->stmts, $this->attrGroups);
         $declarations = RequestDeclarations::extractFromAst(
@@ -575,7 +646,7 @@ final class ScopeAnalyzer
                 'function' => $this->function,
                 'has_inputs' => $hasInputs,
                 'inputs' => $this->inputTypes,
-                'inputs_complete' => $this->incomplete === [],
+                'inputs_complete' => $this->incomplete === [] && !$this->declaredIncomplete,
                 'inputs_incomplete' => array_values(array_unique($this->incomplete, SORT_REGULAR)),
                 'inputs_types_by_location' => $this->locationTypes,
                 'inputs_nested' => $this->nestedKeys,
@@ -588,6 +659,55 @@ final class ScopeAnalyzer
             'findings' => array_values($this->findings),
             'inputs' => $inputsSummary,
         ];
+    }
+
+    /** Read #[AiwafInputs(['field' => 'int'], complete: false)] or a JSON docblock line. */
+    private function readDeclaredInputs(): void
+    {
+        $fields = [];
+        $complete = null;
+        foreach ($this->attrGroups as $group) {
+            foreach ($group->attrs as $attr) {
+                if (strtolower($attr->name->getLast()) !== 'aiwafinputs') {
+                    continue;
+                }
+                foreach ($attr->args as $arg) {
+                    $argName = $arg->name?->toString();
+                    if (($argName === null || $argName === 'fields') && $arg->value instanceof Node\Expr\Array_) {
+                        foreach ($arg->value->items as $item) {
+                            if ($item !== null && $item->key instanceof Node\Scalar\String_ && $item->value instanceof Node\Scalar\String_) {
+                                $fields[$item->key->value] = $item->value->value;
+                            }
+                        }
+                    } elseif ($argName === 'complete' && $arg->value instanceof Node\Expr\ConstFetch) {
+                        $complete = strtolower($arg->value->name->toString()) === 'true';
+                    }
+                }
+                $complete ??= true;
+            }
+        }
+        if (preg_match('/@aiwaf\.inputs\s*(?:\()?\s*(\{[^\r\n]*\})[^\r\n]*/i', $this->doc, $match) === 1) {
+            $decoded = json_decode($match[1], true);
+            if (is_array($decoded)) {
+                foreach ($decoded as $name => $kind) {
+                    if (is_string($kind)) {
+                        $fields[(string) $name] = $kind;
+                    }
+                }
+                $complete = stripos($match[0], 'complete=false') === false;
+            }
+        }
+        foreach ($fields as $name => $kind) {
+            $kind = strtolower($kind);
+            if ($name !== '' && in_array($kind, ['text', 'int', 'float', 'bool', 'uuid'], true)) {
+                $this->inputTypes[$name] = $kind;
+            }
+        }
+        if ($complete === true) {
+            $this->incomplete = [];
+        } elseif ($complete === false) {
+            $this->declaredIncomplete = true;
+        }
     }
 
     /**
@@ -892,6 +1012,30 @@ final class ScopeAnalyzer
             $this->extractValidationRules($args[0]->value);
             return;
         }
+        if ($method === 'createform' && isset($args[0]) && $args[0]->value instanceof Node\Expr\ClassConstFetch
+            && $args[0]->value->class instanceof Node\Name) {
+            $fields = $this->project?->getSymfonyFormSchema($args[0]->value->class->toString(), $this->file);
+            if ($fields !== null) {
+                foreach ($fields as $field => $kind) {
+                    $this->recordInputRead($field, $kind, 'body');
+                }
+            }
+        }
+
+        $receiver = strtolower((string) ($this->resolveCallTargetClass($call->var) ?? ''));
+        if ($receiver === '' && $call->var instanceof Node\Expr\New_ && $call->var->class instanceof Node\Name) {
+            $receiver = strtolower($call->var->class->toString());
+        }
+        if (isset($args[0]) && in_array($method, ['find', 'findone', 'aggregate'], true)
+            && (str_contains($receiver, 'mongodb\\collection') || str_contains($receiver, 'doctrine\\odm\\mongodb'))) {
+            $this->recordIfTainted('nosql', '->' . $method, $args[0]->value, $line);
+        } elseif (isset($args[0]) && str_contains($receiver, 'doctrine\\odm\\mongodb\\query\\builder')
+            && in_array($method, ['field', 'setqueryarray', 'addand', 'addor'], true)) {
+            $this->recordIfTainted('nosql', '->' . $method, $args[0]->value, $line);
+        } elseif (isset($args[0]) && $method === 'createtemplate'
+            && (str_contains($receiver, 'twig\\environment') || str_contains($receiver, 'twig\\loader'))) {
+            $this->recordIfTainted('template', '->createTemplate', $args[0]->value, $line);
+        }
 
         if (in_array($method, ['query', 'exec', 'select', 'statement', 'whereraw', 'orderbyraw', 'selectraw', 'havingraw'], true)) {
             if (isset($args[0])) {
@@ -921,6 +1065,8 @@ final class ScopeAnalyzer
 
         if ($cls === 'db' && in_array($method, ['raw', 'select', 'statement', 'unprepared'], true) && isset($args[0])) {
             $this->recordIfTainted('sql', 'DB::' . $method, $args[0]->value, $line);
+        } elseif ($cls === 'blade' && $method === 'render' && isset($args[0])) {
+            $this->recordIfTainted('template', 'Blade::render', $args[0]->value, $line);
         } elseif ($cls === 'http' && in_array($method, ['get', 'post', 'put', 'delete', 'request'], true) && isset($args[0])) {
             $this->recordIfTainted('ssrf', 'Http::' . $method, $args[0]->value, $line);
         } elseif ($this->project !== null && $call->class instanceof Node\Name && $method !== '') {
@@ -1029,6 +1175,10 @@ final class ScopeAnalyzer
         if ($expr instanceof Node\Expr\MethodCall && $expr->name instanceof Node\Identifier) {
             $method = strtolower($expr->name->toString());
             $args = $expr->getArgs();
+            if ($this->isRequestObject($expr->var) && in_array($method, ['get_params', 'get_json_params', 'get_body_params', 'get_file_params', 'get_url_params'], true)) {
+                $this->incomplete[] = ['code' => 'container_whole', 'detail' => '$request->' . $method . '()'];
+                return ['source' => '$request->' . $method . '()', 'safe_for' => []];
+            }
             if ($this->isRequestObject($expr->var) && in_array($method, ['all', 'collect', 'json', 'except', 'keys', 'only'], true)) {
                 if ($method === 'only' && $args !== [] && $this->recordKeyList($args)) {
                     return ['source' => '$request->only()', 'safe_for' => []];
@@ -1058,7 +1208,7 @@ final class ScopeAnalyzer
                 }
                 return null;
             }
-            if ($this->isRequestObject($expr->var) && in_array($method, ['input', 'query', 'post', 'get', 'integer', 'float', 'boolean', 'string', 'header', 'cookie', 'getcontent'], true)) {
+            if ($this->isRequestObject($expr->var) && in_array($method, ['input', 'query', 'post', 'get', 'get_param', 'integer', 'float', 'boolean', 'string', 'header', 'get_header', 'cookie', 'getcontent'], true)) {
                 if ($method === 'getcontent') {
                     $this->incomplete[] = ['code' => 'raw_body', 'detail' => 'getContent'];
                     return ['source' => '$request->getContent()', 'safe_for' => []];
@@ -1073,7 +1223,7 @@ final class ScopeAnalyzer
                     // accepts any value and converts it. Only integer(), float() and boolean() do.
                     $readKind = $kind;
                     $loc = $method === 'query' ? 'query' : ($method === 'post' ? 'body' : null);
-                    if ($method !== 'header' && $method !== 'cookie') {
+                    if ($method !== 'header' && $method !== 'get_header' && $method !== 'cookie') {
                         $effectiveKind = ($readKind === 'text' && isset($this->formRequestFields[$key]))
                             ? $this->formRequestFields[$key]
                             : $readKind;

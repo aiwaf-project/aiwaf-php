@@ -240,7 +240,7 @@ switch ($command) {
 
             $initRun->stage = TelemetryHook::STAGE_FRAMEWORK;
             $resolvedFw = $framework === 'auto'
-                ? (is_dir($source . '/routes') ? 'laravel' : (is_dir($source . '/config/routes') ? 'symfony' : 'php'))
+                ? InputSchema::detectFramework($source)
                 : $framework;
             $initRun->framework = $resolvedFw;
 

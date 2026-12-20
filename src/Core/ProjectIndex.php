@@ -24,6 +24,10 @@ final class ProjectIndex
 
     /** @var array<string, array<string, string>> lower(fqcnOrShort) => [field => kind] */
     public array $formRequestSchemas = [];
+    /** @var array<string, array<string, string>> Symfony DTO class => field kinds */
+    public array $symfonyDtoSchemas = [];
+    /** @var array<string, array<string, string>> Symfony AbstractType class => field kinds */
+    public array $symfonyFormSchemas = [];
 
     /** @var array<string, array<string, mixed>> lower(funcKey) => summary */
     public array $funcSummaries = [];
@@ -162,6 +166,19 @@ final class ProjectIndex
         return null;
     }
 
+    /** @return array<string, string>|null */
+    public function getSymfonyDtoSchema(string $typeName, string $file): ?array
+    {
+        $resolved = $this->resolveClassName($typeName, $file);
+        return $this->symfonyDtoSchemas[$resolved] ?? null;
+    }
+
+    /** @return array<string, string>|null */
+    public function getSymfonyFormSchema(string $typeName, string $file): ?array
+    {
+        return $this->symfonyFormSchemas[$this->resolveClassName($typeName, $file)] ?? null;
+    }
+
     /**
      * @param array<int, Node> $stmts
      */
@@ -204,10 +221,17 @@ final class ProjectIndex
 
                 $methods = [];
                 $formRequestRules = null;
+                $dtoFields = [];
+                $formFields = [];
                 $looksLikeFormRequest = ($extends !== null && stripos($extends, 'FormRequest') !== false)
                     || substr($short, -7) === 'Request';
 
                 foreach ($node->stmts as $member) {
+                    if ($member instanceof Node\Stmt\Property) {
+                        foreach ($member->props as $property) {
+                            $dtoFields[$property->name->toString()] = self::symfonyFieldKind($member->type, $member->attrGroups);
+                        }
+                    }
                     if ($member instanceof Node\Stmt\ClassMethod) {
                         $mName = $member->name->toString();
                         $mKey = strtolower($mName);
@@ -218,11 +242,21 @@ final class ProjectIndex
                             'params' => $member->params,
                             'stmts' => $member->stmts ?? [],
                         ];
+                        if ($mKey === '__construct') {
+                            foreach ($member->params as $param) {
+                                if ($param->flags !== 0 && $param->var instanceof Node\Expr\Variable && is_string($param->var->name)) {
+                                    $dtoFields[$param->var->name] = self::symfonyFieldKind($param->type, $param->attrGroups);
+                                }
+                            }
+                        }
                         if ($mKey === 'rules' && $looksLikeFormRequest) {
                             $extracted = self::extractFormRequestRulesFromMethod($member);
                             if ($extracted !== []) {
                                 $formRequestRules = $extracted;
                             }
+                        }
+                        if ($mKey === 'buildform' && $extends !== null && str_ends_with(strtolower($extends), 'abstracttype')) {
+                            $formFields = self::extractSymfonyFormFields($member);
                         }
                     }
                 }
@@ -237,6 +271,12 @@ final class ProjectIndex
                 $this->shortClassMap[strtolower($short)] = $clsKey;
                 if ($formRequestRules !== null) {
                     $this->formRequestSchemas[$clsKey] = $formRequestRules;
+                }
+                if ($dtoFields !== []) {
+                    $this->symfonyDtoSchemas[$clsKey] = $dtoFields;
+                }
+                if ($formFields !== []) {
+                    $this->symfonyFormSchemas[$clsKey] = $formFields;
                 }
                 continue;
             }
@@ -256,6 +296,64 @@ final class ProjectIndex
                 }
             }
         }
+    }
+
+    /** @param array<int, Node\AttributeGroup> $attrs */
+    private static function symfonyFieldKind(?Node $type, array $attrs): string
+    {
+        if ($type instanceof Node\NullableType) {
+            $type = $type->type;
+        }
+        $raw = $type instanceof Node\Identifier || $type instanceof Node\Name ? strtolower($type->toString()) : '';
+        $kind = match ($raw) {
+            'int', 'integer' => 'int',
+            'float', 'double' => 'float',
+            'bool', 'boolean' => 'bool',
+            default => str_ends_with($raw, 'uuid') ? 'uuid' : 'text',
+        };
+        foreach ($attrs as $group) {
+            foreach ($group->attrs as $attr) {
+                $constraint = strtolower($attr->name->getLast());
+                if ($constraint === 'uuid') {
+                    $kind = 'uuid';
+                } elseif ($constraint === 'type' && isset($attr->args[0]) && $attr->args[0]->value instanceof Node\Scalar\String_) {
+                    $kind = match (strtolower($attr->args[0]->value->value)) {
+                        'int', 'integer' => 'int',
+                        'float', 'double', 'numeric' => 'float',
+                        'bool', 'boolean' => 'bool',
+                        default => 'text',
+                    };
+                }
+            }
+        }
+        return $kind;
+    }
+
+    /** @return array<string, string> */
+    private static function extractSymfonyFormFields(Node\Stmt\ClassMethod $method): array
+    {
+        $fields = [];
+        $finder = new \PhpParser\NodeFinder();
+        foreach ($finder->findInstanceOf($method->stmts ?? [], Node\Expr\MethodCall::class) as $call) {
+            if (!$call->name instanceof Node\Identifier || strtolower($call->name->toString()) !== 'add') {
+                continue;
+            }
+            $args = $call->getArgs();
+            if (!isset($args[0]) || !$args[0]->value instanceof Node\Scalar\String_) {
+                continue;
+            }
+            $field = $args[0]->value->value;
+            $type = isset($args[1]) && $args[1]->value instanceof Node\Expr\ClassConstFetch && $args[1]->value->class instanceof Node\Name
+                ? strtolower($args[1]->value->class->getLast()) : '';
+            $fields[$field] = match ($type) {
+                'integertype' => 'int',
+                'numbertype', 'moneytype', 'percenttype' => 'float',
+                'checkboxtype' => 'bool',
+                'uuidtype' => 'uuid',
+                default => 'text',
+            };
+        }
+        return $fields;
     }
 
     /**

@@ -40,6 +40,15 @@ class AiwafBundle extends Bundle
             foreach ($this->getConsoleCommandClasses() as $cmdClass) {
                 if (!$container->hasDefinition($cmdClass)) {
                     $def = $container->register($cmdClass, $cmdClass);
+                    if ($cmdClass === Command\AiwafInitCommand::class && method_exists($def, 'setArguments')
+                        && class_exists(\Symfony\Component\DependencyInjection\Reference::class)) {
+                        $projectDir = method_exists($container, 'hasParameter') && $container->hasParameter('kernel.project_dir')
+                            ? $container->getParameter('kernel.project_dir') : null;
+                        $def->setArguments([
+                            new \Symfony\Component\DependencyInjection\Reference('router', \Symfony\Component\DependencyInjection\ContainerInterface::NULL_ON_INVALID_REFERENCE),
+                            $projectDir,
+                        ]);
+                    }
                     if (method_exists($def, 'addTag')) {
                         $def->addTag('console.command');
                     }
@@ -63,6 +72,7 @@ class AiwafBundle extends Bundle
         return [
             Command\AiwafAuditCommand::class,
             Command\AiwafDiagnoseCommand::class,
+            Command\AiwafInitCommand::class,
         ];
     }
 }

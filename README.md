@@ -14,7 +14,7 @@ AIWAF is a defense-in-depth component. It does not replace secure application co
 - **Honeypot field, view helpers, & form timing**: Detects hidden honeypot field (`aiwaf_honeytrap` by default; set `AIWAF_HONEYPOT_FIELD_NAME` to rename it) submissions and overly fast or expired GET-to-POST timings using file, Redis, or APCu state, skipping authenticated Laravel users, Symfony Security/session users, and active PHP auth sessions. Includes Blade (`@aiwafHoneypot`), Twig (`{{ aiwaf_honeypot() }}`), and `HoneypotChecker::renderField()`.
 - **UUID tamper detection & post-response decay**: Validates UUID formatting pre-request and scores repeated `404` vs `<400` responses post-request (`AIWAF::recordResponse()`).
 - **Pure-PHP GeoIP (`.mmdb`) & country policies**: Reads bundled IPinfo Lite `.mmdb` databases directly via `AIWAF\Core\MmdbReader` (or `MaxMind\Db\Reader` when installed) for IPv4 and IPv6, evaluating country allowlists, blocklists, and dynamic CSV/DB blocks.
-- **Cross-file PHP AST injection audit & route schemas**: Parses PHP, Laravel (`routes/*.php`, `FormRequest::rules()`, live `Router`), and Symfony (`#[Route]`) without running user code; generates `.aiwaf/paths.json` manifests enforcing `RouteRisks`, `RouteSchemaPolicy`, `MethodInference`, `RequestDeclarations`, and strict input rules.
+- **Cross-file PHP AST injection audit & route schemas**: Statically parses PHP, Laravel (`routes/*.php`, `FormRequest::rules()`), and Symfony (`#[Route]`); framework commands can also read the live router. Generates `.aiwaf/paths.json` manifests enforcing `RouteRisks`, `RouteSchemaPolicy`, `MethodInference`, `RequestDeclarations`, and strict input rules.
 - **Pluggable storage backends (`AIWAF_STORAGE_BACKEND`)**: `memory`, `file`, `csv` (`PolicyCsvStorage` under `AIWAF_DATA_DIR`), and `db` (PDO SQLite).
 - **WebSocket handshake & message guards**: Enforces Origin wildcard checks, authorization hooks, per-IP connection limits, sliding-window message rates, and SQL/RCE frame inspection across `GenericWebSocketAdapter`, `RatchetComponentWrapper`, and `SwooleWebSocketAdapter`.
 - **Framework adapters & PHP 8 attributes**: Laravel (`AiwafServiceProvider` with Composer auto-discovery, publishable `config/aiwaf.php`, middleware alias `'aiwaf'`, Artisan commands), Symfony (`AiwafBundle`, `AiwafSubscriber`, Console commands), and WordPress (`AiwafWordPressAdapter`), plus `#[AiwafExempt]`, `#[AiwafRateLimit]`, `#[AiwafOnly]`, `#[AiwafExcept]`, and `#[AiwafRequire]`.
@@ -125,11 +125,14 @@ php bin/aiwaf audit path/to/app --format=sarif --output=aiwaf.sarif --fail-on-fi
 | `redirect` | `header(...)` |
 | `xxe` | `simplexml_load_string`, `->loadXML` |
 | `ldap`, `xpath`, `redos` | `ldap_search`, `->evaluate`, `preg_match`, `preg_replace` |
+| `nosql` | MongoDB collection `find` / `findOne` / `aggregate` with request-built query input |
+| `template` | Twig `createTemplate`, Blade `render` with request-built template source |
 
 ### Cross-File Analysis, Laravel `FormRequest`, & Baseline Filtering
 
 - **Cross-file symbols (`ProjectIndex`)**: Resolves `namespace` / `use` imports, `extends` class inheritance chains, typed object variables (`new Helper()`, typed method parameters), inter-procedural parameter-to-sink propagation, and tainted helper return values across files.
 - **Validation & Sanitizers**: Understands scalar casts (`(int)`, `(float)`, `(bool)`, `intval`, `floatval`, `boolval`), operation-specific encoders (`htmlspecialchars`, `htmlentities`, `urlencode`, `escapeshellarg`, `escapeshellcmd`), `$request->validate([...])`, and typed Laravel `FormRequest::rules()` classes (including nested keys such as `'customer.email'`).
+- **Declared and Symfony inputs**: `#[AiwafInputs(['page' => 'int'], complete: false)]` or `/** @aiwaf.inputs {"page":"int"} complete=false */` adds typed route inputs. Symfony `#[MapRequestPayload]`, `#[MapQueryString]`, and `#[MapQueryParameter]` read DTO types, validator `Uuid` / `Type` constraints, and `AbstractType::buildForm()` fields during source audit.
 - **Baseline & CI Exit Codes**:
   - `--format text|json|sarif` (emits SARIF 2.1.0 for GitHub Code Scanning).
   - `--baseline report.json` ignores previously recorded findings (matched by file, sink, call, function, and source rather than fragile line numbers).
@@ -280,7 +283,7 @@ $wsApp = new RatchetComponentWrapper($yourRatchetComponent, $guard);
 
 Enable `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`:
 - `AiwafSubscriber` hooks `KernelEvents::REQUEST` at priority `7` (after routing priority `32` and the Symfony Security firewall priority `8`, so controller attributes and authenticated tokens/sessions are resolved) and `KernelEvents::RESPONSE` at priority `-1024` (recording response status and latency).
-- Registers Console commands `aiwaf:audit` and `aiwaf:diagnose`.
+- Registers Console commands `aiwaf:init`, `aiwaf:audit`, and `aiwaf:diagnose`. Run `php bin/console aiwaf:init` to build a manifest from the live router (including routes in YAML/PHP configuration) and the source audit. Pass `--no-audit` to inventory routes only.
 - Exposes `{{ aiwaf_honeypot() }}` via `AIWAF\Frameworks\Symfony\Twig\AiwafTwigExtension`.
 - `AIWAF_*` settings can go in `.env`: AIWAF reads `$_ENV` and `$_SERVER`, where Symfony's Dotenv puts them, as well as the process environment, which wins when both are set.
 
@@ -293,6 +296,8 @@ use AIWAF\Frameworks\WordPress\AiwafWordPressAdapter;
 
 AiwafWordPressAdapter::register();
 ```
+
+For a plugin or theme, `vendor/bin/aiwaf init --framework=wordpress --source=path/to/plugin` inventories literal `register_rest_route()` calls under `/wp-json/...` and audits their callbacks. A plugin header or WordPress root is also detected with `--framework=auto`. Dynamic route names that source analysis cannot resolve are reported as discovery warnings.
 
 ### Plain PHP & Route Awareness
 
