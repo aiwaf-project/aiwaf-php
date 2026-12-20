@@ -288,6 +288,34 @@ class TestLogsAndTrainer extends TestCase
         @rmdir($dir);
     }
 
+    public function testTrainingImportsTheOldJudgedMarkIntoReceipts(): void
+    {
+        $dir = sys_get_temp_dir() . '/aiwaf_legacy_mark_' . bin2hex(random_bytes(8));
+        mkdir($dir, 0700);
+        $logPath = $dir . '/access.log';
+        file_put_contents($logPath,
+            "203.0.113.1 - - [10/Oct/2026:00:00:00 +0000] \"GET /products/a HTTP/1.1\" 200 1 \"-\" \"UA\"\n"
+            . "203.0.113.1 - - [10/Oct/2026:00:00:01 +0000] \"GET /products/b HTTP/1.1\" 200 1 \"-\" \"UA\"\n");
+        $mark = $dir . '/training_mark_' . substr(hash('sha256', $logPath), 0, 16) . '.txt';
+        file_put_contents($mark, (string) strtotime('2026-10-10T00:00:00+00:00') . ' 1');
+        $this->setEnv('AIWAF_ACCESS_LOG', $logPath);
+        $this->setEnv('AIWAF_RESOURCE_DIR', $dir);
+        $this->setEnv('AIWAF_TRAINING_STATE_DIR', $dir);
+        $this->setEnv('AIWAF_MIN_TRAIN_LOGS', '1');
+        try {
+            (new AIWAF())->detectAndTrain(true, false);
+            $evidence = new \AIWAF\Core\TrainingEvidence($dir);
+            $parsed = array_map([Logs::class, 'parseLogLine'], Logs::readRotatedLogs($logPath));
+            $this->assertSame([1], $evidence->freshIndices($parsed));
+            $evidence->close();
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+    }
+
     public function testDetectAndTrainPathResolverPreventsLearningKnownRoutes(): void
     {
         $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aiwaf_train_route_resolver_' . uniqid('', true);

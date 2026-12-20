@@ -429,7 +429,7 @@ PHP
             $this->assertSame('no', $run('blocked', '203.0.113.50'), 'old lines were judged again');
             $this->assertSame('yes', $run('blocked', '203.0.113.52'));
             $this->assertSame('yes', $run('blocked', '203.0.113.53'), 'lines in the last judged second were skipped');
-            $this->assertCount(1, glob($dir . '/training_mark_*.txt') ?: [], 'the mark is not beside the model');
+            $this->assertFileExists($dir . '/training_evidence.json');
             $this->assertSame('no', $run('blocked', '203.0.113.51'));
         } finally {
             $remove($dir);

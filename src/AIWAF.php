@@ -1285,6 +1285,25 @@ class AIWAF
      */
     public function detectAndTrain(bool $disableAi = false, bool $forceAi = false): void
     {
+        $logPath = \AIWAF\Core\Env::path('AIWAF_ACCESS_LOG');
+        if (!is_string($logPath) || trim($logPath) === '') {
+            $this->runTraining($disableAi, $forceAi, null);
+            return;
+        }
+        $directory = \AIWAF\Core\Env::path('AIWAF_TRAINING_STATE_DIR');
+        if (!is_string($directory) || trim($directory) === '') {
+            $directory = \AIWAF\Core\Paths::resourceDir();
+        }
+        $evidence = new \AIWAF\Core\TrainingEvidence($directory);
+        try {
+            $this->runTraining($disableAi, $forceAi, $evidence);
+        } finally {
+            $evidence->close();
+        }
+    }
+
+    private function runTraining(bool $disableAi, bool $forceAi, ?\AIWAF\Core\TrainingEvidence $evidence): void
+    {
         $telemetry = [
             'lines_total' => 0,
             'parsed_rows' => 0,
@@ -1360,6 +1379,28 @@ class AIWAF
             Utils::log('Training skipped: insufficient parsed logs.');
             self::recordTrainingTelemetry($telemetry, 'skipped-below-min-train-logs');
             return;
+        }
+
+        // Preserve decisions made before receipt storage was introduced. The old mark recorded
+        // the last timestamp and how many rows at that timestamp were judged. Seed only once;
+        // subsequent runs use receipts even when logs are rotated or reordered.
+        if (!$evidence->hasStateFile()) {
+            $markFile = \AIWAF\Core\Paths::resource('training_mark_' . substr(hash('sha256', $logPath), 0, 16) . '.txt');
+            $savedMark = @file_get_contents($markFile);
+            if (is_string($savedMark) && preg_match('/^(\d+(?:\.\d+)?)(?:\s+(\d+))?\s*$/', $savedMark, $mark) === 1) {
+                $until = (float) $mark[1];
+                $atMark = (int) ($mark[2] ?? 0);
+                $seenAtMark = 0;
+                $judged = [];
+                foreach ($parsed as $record) {
+                    $timestamp = $record['timestamp'] ?? null;
+                    $epoch = $timestamp instanceof \DateTimeInterface ? (float) $timestamp->format('U.u') : (is_numeric($timestamp) ? (float) $timestamp : 0.0);
+                    if ($epoch < $until || ($epoch === $until && ++$seenAtMark <= $atMark)) {
+                        $judged[] = $record;
+                    }
+                }
+                $evidence->seedPreviouslyJudged($judged);
+            }
         }
 
         $runtimeConfig = Config::toRuntimeConfig();
@@ -1476,30 +1517,14 @@ class AIWAF
             ? (array) $forest->predictLearned($matrix)
             : $forest->predict($matrix, $anomalyThreshold);
 
-        // Only lines newer than the previous run are judged, as in the Python package: older lines
-        // were judged then, and judging them again would block an IP an admin has since unblocked.
-        // Log times only go to the second, so the mark also counts the lines judged in its last
-        // second: lines written in that second after the previous run read the log are still judged.
-        $recordList = array_values($records);
-        [$judgedUntil, $judgedAtMark] = self::trainingMark($logPath);
-        $times = [];
-        foreach ($recordList as $idx => $record) {
-            $times[$idx] = self::epochSeconds($record['timestamp'] ?? null);
-        }
-        $newest = $times === [] ? 0.0 : max($times);
-        $atNewest = count(array_keys($times, $newest, true));
-        $seenAtMark = 0;
+        // Fit on all history, but enforce only against requests without a committed receipt.
+        // The ledger's lock covers reading, scoring, and committing this training run.
+        $fresh = array_fill_keys($evidence->freshIndices($parsed), true);
         $anomalousIps = [];
         $statsByIp = [];
         foreach ($predictions as $idx => $pred) {
-            $ts = $times[$idx] ?? 0.0;
-            if ($judgedUntil !== null) {
-                if ($ts < $judgedUntil) {
-                    continue;
-                }
-                if ($ts === $judgedUntil && ++$seenAtMark <= $judgedAtMark) {
-                    continue;
-                }
+            if (!isset($fresh[$idx])) {
+                continue;
             }
             if ($pred !== -1) {
                 continue;
@@ -1550,61 +1575,16 @@ class AIWAF
                 continue;
             }
 
-            IPBlocker::blockIp((string) $ip);
-            $blockedIps[] = (string) $ip;
+            if ($evidence->canBlock((string) $ip)) {
+                IPBlocker::blockIp((string) $ip);
+                $evidence->commit((string) $ip);
+                $blockedIps[] = (string) $ip;
+            }
         }
 
         $telemetry['blocked_ips'] = count($blockedIps);
         $telemetry['blocked_country_top'] = self::countryTop($blockedIps);
-        self::saveTrainingMark($logPath, $newest, $atNewest);
         self::recordTrainingTelemetry($telemetry, 'completed-ai');
-    }
-
-    /** A log timestamp (DateTime or epoch number) as epoch seconds; 0 when there is none. */
-    private static function epochSeconds($timestamp): float
-    {
-        if ($timestamp instanceof \DateTimeInterface) {
-            return (float) $timestamp->format('U.u');
-        }
-        return is_numeric($timestamp) ? (float) $timestamp : 0.0;
-    }
-
-    /**
-     * Where training remembers how far through a log it has judged: beside the model, so it lasts
-     * across reboots and belongs to this app's blocklist, one file per log path.
-     */
-    private static function trainingMarkFile(string $logPath): string
-    {
-        return \AIWAF\Core\Paths::resource('training_mark_' . substr(hash('sha256', $logPath), 0, 16) . '.txt');
-    }
-
-    /**
-     * The newest log time an earlier run judged and how many lines it judged at that time, or
-     * [null, 0] before the first run.
-     *
-     * @return array{0: ?float, 1: int}
-     */
-    private static function trainingMark(string $logPath): array
-    {
-        $saved = @file_get_contents(self::trainingMarkFile($logPath));
-        if (!is_string($saved) || preg_match('/^(\d+(?:\.\d+)?)(?:\s+(\d+))?\s*$/', $saved, $m) !== 1) {
-            return [null, 0];
-        }
-        return [(float) $m[1], (int) ($m[2] ?? 0)];
-    }
-
-    private static function saveTrainingMark(string $logPath, float $newest, int $atNewest): void
-    {
-        $file = self::trainingMarkFile($logPath);
-        if ($newest <= 0.0 || !\AIWAF\Core\Paths::ensureParent($file)) {
-            return;
-        }
-        $tmp = $file . '.' . getmypid() . '.tmp';
-        if (@file_put_contents($tmp, sprintf('%.6F %d', $newest, $atNewest)) !== false) {
-            if (!@rename($tmp, $file)) {
-                @unlink($tmp);
-            }
-        }
     }
 
     /**

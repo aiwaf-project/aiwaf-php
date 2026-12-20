@@ -420,6 +420,8 @@ PHP's `IsolationForest::fit()` uses a PHP translation of the AIWAF Rust forest a
 
 New JSON models also contain Python's `model_type` and `model_state` fields. PHP reads Python's Rust model artifacts, and `aiwaf_rust.IsolationForest.from_json()` reads PHP's `model_state`. Set `AIWAF_MODEL_STORAGE=db` to store this artifact in the configured PDO database; `file` is the default. The Rust-generated `tests/fixtures/model_parity_cases.json` checks 200 scores and anomaly decisions across runtimes.
 
+Offline training stores non-expiring SHA-256 request receipts in `training_evidence.json` and serializes trainers with `training_evidence.lock`. By default these live in the resource directory; set `AIWAF_TRAINING_STATE_DIR` to share the same state directory with Python training. A successful block consumes that IP's observed requests; unblocked or exempt IPs keep their evidence. An unreadable or invalid ledger stops training rather than replaying old requests. On upgrade, PHP imports previously judged requests from its old `training_mark_*.txt` once.
+
 Supported training log sources (`AIWAF_ACCESS_LOG`):
 - Combined/common `.log`, rotated `.log.1`, gzipped `.log.gz`
 - CSV logs (`.csv`, `.csv.gz`) containing `timestamp`, `ip`, `method`, `path`, `status_code`, `response_time` (plus AccessLogger's `json` and `csv` outputs)
@@ -443,6 +445,7 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_STORAGE_DB_PATH` / `AIWAF_STORAGE_DB_DSN` | `storage.db_path` / `storage.db_dsn` | `""` |
 | `AIWAF_MODEL_STORAGE` | Isolation Forest artifact: `file` or `db` (uses the configured PDO database) | `file` |
 | `AIWAF_MODEL_PATH` | Forest JSON path when model storage is `file` | `<resource_dir>/forest_model.json` |
+| `AIWAF_TRAINING_STATE_DIR` | Directory shared with Python for training receipts and trainer lock | resource directory |
 | `AIWAF_DATA_DIR` | `storage.data_dir` | `aiwaf_data` |
 | `AIWAF_TRUSTED_PROXIES` | Trusted proxy CIDRs (`default`, `cloudflare`, custom CSV) | `default` |
 | `AIWAF_PROXY_HEADER` | `auto` \| `x-forwarded-for` \| `x-real-ip` | `auto` |
