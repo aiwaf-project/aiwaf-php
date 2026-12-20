@@ -34,6 +34,9 @@ class AIWAF
     private static bool $rateLimiterConfigured = false;
     private static bool $rateLimiterUnavailable = false;
     private static bool $monitorMode = false;
+
+    /** @var array<int, callable(array<string, mixed>): void> See onRefusal(). */
+    private static array $refusalListeners = [];
     private static bool $shutdownRegistered = false;
 
     /** @var array<string, mixed> */
@@ -56,6 +59,49 @@ class AIWAF
             'exempt' => false,
             'response_recorded' => false,
         ], $context);
+    }
+
+    /**
+     * Calls $listener for each request AIWAF refuses, or would refuse in monitor mode, just
+     * before the response is sent. It gets one array: ip, status, reason, rule, path, method,
+     * monitor (true when the request is let through in monitor mode), blocklisted (whether the
+     * address was added to the blocklist) and time. A host can count refusals or show them in its
+     * own screens this way. A listener that throws is logged and skipped; it can't stop the
+     * refusal.
+     *
+     * @param callable(array<string, mixed>): void $listener
+     */
+    public static function onRefusal(callable $listener): void
+    {
+        self::$refusalListeners[] = $listener;
+    }
+
+    /** Removes every listener added with onRefusal(). */
+    public static function clearRefusalListeners(): void
+    {
+        self::$refusalListeners = [];
+    }
+
+    /** @param array<string, mixed> $event */
+    private static function notifyRefusal(array $event): void
+    {
+        if (self::$refusalListeners === []) {
+            return;
+        }
+        $event += [
+            'path' => Utils::getRequestPath(),
+            'method' => strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
+            'monitor' => self::$monitorMode,
+            'blocklisted' => false,
+            'time' => microtime(true),
+        ];
+        foreach (self::$refusalListeners as $listener) {
+            try {
+                $listener($event);
+            } catch (\Throwable $error) {
+                Utils::log('AIWAF: a refusal listener failed: ' . $error->getMessage());
+            }
+        }
     }
 
     public static function resetRequestState(): void
@@ -805,6 +851,7 @@ class AIWAF
     private static function unavailable(string $message): void
     {
         Utils::log($message);
+        self::notifyRefusal(['ip' => Utils::getClientIp(), 'status' => 503, 'reason' => $message, 'rule' => 'unavailable']);
         if (self::$monitorMode) {
             Utils::log('AIWAF monitor: would return 503; letting the request through');
             return;
@@ -1021,9 +1068,11 @@ class AIWAF
     private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null, ?string $rule = null): void
     {
         self::$requestContext['flagged'] = true;
+        $event = ['ip' => $ip, 'status' => $status, 'reason' => $reason, 'rule' => $rule ?? $reason];
         if (self::$monitorMode) {
             Utils::log("AIWAF monitor: would block $ip with $status ($reason)");
             \AIWAF\Core\Telemetry::countRuntimeRule($rule ?? $reason, 'php', 'monitor');
+            self::notifyRefusal($event);
             return;
         }
         \AIWAF\Core\Telemetry::countRuntimeRule($rule ?? $reason);
@@ -1042,7 +1091,9 @@ class AIWAF
                 $extendedInfo += self::extendedRequestInfo($runtimeConfig);
             }
             IPBlocker::blockIp($ip, $reason, null, $extendedInfo, $useReputation, $permanentThreshold);
+            $event['blocklisted'] = true;
         }
+        self::notifyRefusal($event);
         if ($status === 429) \AIWAF\Core\BlockResponses::sendThrottleResponse();
         if ($status === 409) \AIWAF\Core\BlockResponses::sendPageExpiredResponse();
         \AIWAF\Core\BlockResponses::sendBlockedResponse($reason, $status);

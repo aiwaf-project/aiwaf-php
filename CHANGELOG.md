@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 — 2026-12-20
+
+- **Storage the application supplies:** implement `AIWAF\Core\StorageDriver` and register it with
+  `StorageBackend::useDriver()` to keep the blocklist, learned keywords, exempt addresses and
+  blocked countries in a connection the application already has, such as WordPress's `$wpdb`.
+  The driver only stores and returns values; AIWAF still decides when blocks expire and how repeat
+  offences lengthen them.
+- **Refusal listeners:** `AIWAF::onRefusal()` reports each request AIWAF refuses, or would refuse
+  in monitor mode, with its address, status, reason, rule, path and method, and whether the address
+  was added to the blocklist. A listener that fails is logged and can't stop the refusal.
+
 ## 1.3.0 — 2026-12-20
 
 **Retrain after upgrading.** The feature log now records each client's real burst count (see

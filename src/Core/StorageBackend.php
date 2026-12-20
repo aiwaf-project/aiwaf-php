@@ -15,6 +15,9 @@ final class StorageBackend
     /** @var self|null */
     private static ?self $override = null;
 
+    /** Storage supplied by the host application; see useDriver(). */
+    private static ?StorageDriver $driver = null;
+
     /** @var RuntimeConfig|null */
     private static ?RuntimeConfig $activeConfig = null;
 
@@ -42,7 +45,9 @@ final class StorageBackend
         array $options = []
     ) {
         $normalized = strtolower(trim($backend));
-        $this->backend = in_array($normalized, self::VALID_BACKENDS, true) ? $normalized : 'file';
+        $this->backend = self::$driver !== null
+            ? 'driver'
+            : (in_array($normalized, self::VALID_BACKENDS, true) ? $normalized : 'file');
         $this->namespace = (string) ($options['namespace'] ?? 'default');
         $this->filePath = (string) ($options['file_path'] ?? 'aiwaf_data.json');
         $this->blockedIpsPath = (string) ($options['blocked_ips_path'] ?? Paths::resource('blocked_ips.json'));
@@ -51,6 +56,16 @@ final class StorageBackend
         $this->dbPath = isset($options['db_path']) && $options['db_path'] !== '' ? (string) $options['db_path'] : null;
         $this->dbDsn = isset($options['db_dsn']) && $options['db_dsn'] !== '' ? (string) $options['db_dsn'] : null;
         $this->permanentThreshold = (int) ($options['permanent_block_threshold'] ?? 5);
+    }
+
+    /**
+     * Keeps the blocklist, learned keywords, exempt addresses and blocked countries in storage the
+     * host application supplies, in place of storage.backend, until useDriver(null). The backend's
+     * name is then "driver".
+     */
+    public static function useDriver(?StorageDriver $driver): void
+    {
+        self::$driver = $driver;
     }
 
     public static function setOverride(?self $backend): void
@@ -125,6 +140,12 @@ final class StorageBackend
         ?int $permanentThreshold = null
     ): void {
         $threshold = $permanentThreshold ?? $this->permanentThreshold;
+
+        if ($driver = $this->driver()) {
+            $existing = $this->getBlock($ip);
+            $driver->putBlock($this->buildBlockEntry($ip, $reason, $durationSeconds, $extendedInfo, $useReputation, $threshold, $existing));
+            return;
+        }
 
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             BlacklistManager::block(
@@ -207,6 +228,11 @@ final class StorageBackend
 
     public function unblockIp(string $ip): void
     {
+        if ($driver = $this->driver()) {
+            $driver->deleteBlock($ip);
+            return;
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             BlacklistManager::unblock($ip, $this->blockedIpsPath);
             return;
@@ -242,6 +268,18 @@ final class StorageBackend
 
     public function getBlock(string $ip): ?array
     {
+        if ($driver = $this->driver()) {
+            $entry = $driver->getBlock($ip);
+            if ($entry === null) {
+                return null;
+            }
+            if (!$this->isActive($entry)) {
+                $driver->deleteBlock($ip);
+                return null;
+            }
+            return $entry;
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             return BlacklistManager::getEntry($ip, $this->blockedIpsPath);
         }
@@ -272,6 +310,18 @@ final class StorageBackend
      */
     public function allEntries(): array
     {
+        if ($driver = $this->driver()) {
+            $active = [];
+            foreach ($driver->allBlocks() as $entry) {
+                if ($this->isActive($entry)) {
+                    $active[] = $entry;
+                } else {
+                    $driver->deleteBlock((string) ($entry['ip'] ?? ''));
+                }
+            }
+            return $active;
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             return BlacklistManager::allEntries($this->blockedIpsPath);
         }
@@ -368,6 +418,10 @@ final class StorageBackend
      */
     public function readKeywordCounts(): array
     {
+        if ($driver = $this->driver()) {
+            return $driver->keywordCounts();
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             return (new KeywordFallbackStore($this->keywordStorePath))->all();
         }
@@ -402,6 +456,11 @@ final class StorageBackend
     {
         $kw = trim($keyword);
         if ($kw === '') {
+            return;
+        }
+
+        if ($driver = $this->driver()) {
+            $driver->addKeyword($kw, $count);
             return;
         }
 
@@ -445,6 +504,11 @@ final class StorageBackend
             return;
         }
 
+        if ($driver = $this->driver()) {
+            $driver->removeKeyword($kw);
+            return;
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             (new KeywordFallbackStore($this->keywordStorePath))->remove($kw);
             return;
@@ -475,6 +539,11 @@ final class StorageBackend
 
     public function resetKeywords(): void
     {
+        if ($driver = $this->driver()) {
+            $driver->clearKeywords();
+            return;
+        }
+
         if ($this->backend === 'file' && !$this->usesUnifiedJsonFile()) {
             foreach ($this->readKeywords() as $kw) {
                 $this->removeKeyword($kw);
@@ -515,6 +584,9 @@ final class StorageBackend
      */
     public function readAllowlist(): array
     {
+        if ($driver = $this->driver()) {
+            return array_values(array_map('strval', $driver->allowlist()));
+        }
         if ($this->backend === 'csv') {
             return $this->csv()->readAllowlist();
         }
@@ -547,6 +619,11 @@ final class StorageBackend
         $isAdd = $op === 'add' || strpos($op, 'add_') === 0;
         if (!$isRemove && !$isAdd) {
             return false;
+        }
+
+        if ($driver = $this->driver()) {
+            $isAdd ? $driver->addAllowlist($val) : $driver->removeAllowlist($val);
+            return true;
         }
 
         if ($this->backend === 'memory') {
@@ -596,6 +673,9 @@ final class StorageBackend
      */
     public function readGeoBlockedCountries(): array
     {
+        if ($driver = $this->driver()) {
+            return array_values(array_map('strval', $driver->geoCountries()));
+        }
         if ($this->backend === 'csv') {
             return $this->csv()->readGeoBlockedCountries();
         }
@@ -616,6 +696,11 @@ final class StorageBackend
     {
         $norm = strtoupper(trim($code));
         if ($norm === '') {
+            return;
+        }
+
+        if ($driver = $this->driver()) {
+            $remove ? $driver->removeGeoCountry($norm) : $driver->addGeoCountry($norm);
             return;
         }
 
@@ -664,6 +749,12 @@ final class StorageBackend
     // ------------------------------------------------------------------
     // Internals
     // ------------------------------------------------------------------
+
+    /** The host application's storage when this backend uses it. */
+    private function driver(): ?StorageDriver
+    {
+        return $this->backend === 'driver' ? self::$driver : null;
+    }
 
     private function usesUnifiedJsonFile(): bool
     {

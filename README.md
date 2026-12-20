@@ -371,9 +371,13 @@ php bin/aiwaf-detect [--force-ai] [--disable-ai]                          # Stan
 - `file` (default in runtime `Config::toRuntimeConfig()`): uses lock-protected JSON (`blocked_ips.json` / `dynamic_keywords.json` or unified `AIWAF_STORAGE_FILE_PATH`).
 - `csv`: canonical CSV files (`blocklist.csv`, `allowlist.csv`, `keywords.csv`, `geo_blocked_countries.csv`, `path_exemptions.csv`) under `AIWAF_DATA_DIR` via `PolicyCsvStorage`.
 - `db`: PDO SQLite (`AIWAF_STORAGE_DB_PATH` defaulting to `<data_dir>/aiwaf_storage.sqlite`), or MySQL/MariaDB through `AIWAF_STORAGE_DB_DSN`.
+- `memory`: in-process array storage (useful for unit tests and long-running Swoole/RoadRunner/Octane workers).
 
 The `file` and `csv` backends hold a lock from reading a file to writing it back, so changes made at the same time by several PHP workers are all kept, and they replace a file only once its new version is written in full (a full disk leaves the old file in place and logs an error).
-- `memory`: in-process array storage (useful for unit tests and long-running Swoole/RoadRunner/Octane workers).
+
+#### Storage the application supplies
+
+An application that already has a database connection (WordPress's `$wpdb`, say) can keep this state there: implement `AIWAF\Core\StorageDriver` and register it with `StorageBackend::useDriver($driver)`. It is then used in place of `AIWAF_STORAGE_BACKEND`, and the backend's name is `driver`; `useDriver(null)` goes back. A driver only stores and returns values: save each block entry as the array it is given (as JSON, say) and return it unchanged. AIWAF keeps the rules, such as when a block expires and how repeat offences lengthen it, and removes expired entries through `deleteBlock()`.
 
 ### Rate-Limit Drivers (`AIWAF_RATE_LIMIT_BACKEND` / `RateLimiter::initAdapter`)
 
@@ -436,6 +440,8 @@ Supported training log sources (`AIWAF_ACCESS_LOG`):
 - CSV logs (`.csv`, `.csv.gz`) containing `timestamp`, `ip`, `method`, `path`, `status_code`, `response_time` (plus AccessLogger's `json` and `csv` outputs)
 
 ## Telemetry
+
+- **Refusals (`AIWAF::onRefusal()`)**: calls a function for each request AIWAF refuses, or would refuse in `monitor` mode, just before the response is sent, so an application can count refusals or list them in its own screens. It gets an array with `ip`, `status`, `reason`, `rule`, `path`, `method`, `monitor`, `blocklisted` and `time`. A listener that throws is logged and skipped. `AIWAF::clearRefusalListeners()` removes them.
 
 - **Local diagnostics (`AIWAF\Core\Telemetry`)**: Tracks per-request rule counts (`getRuntimeRuleCounts()`), trainer metrics (`getLastTrainingTelemetry()`), configuration warnings (`warnings()`), and system health (`diagnose()`).
 - **Opt-in reporting (`AIWAF\Core\TelemetryHook`)**: Off by default (`false` unless `AIWAF_TELEMETRY_ENABLED=true` or consent is saved with `bin/aiwaf telemetry on`, stored as `telemetry.json` in the runtime folder). `DO_NOT_TRACK=1` or `AIWAF_TELEMETRY=off` always turns it off. Monitor mode counts what it would have blocked, under the `monitor` mode. Runtime rule counts are saved locally and sent only when you run `bin/aiwaf telemetry flush`; `init` stage counts are sent when `init` finishes. When opted in and configured with `AIWAF_TELEMETRY_ENDPOINT`, transmits privacy-reduced fixed rule counters and `init` stage counts (route count, incomplete route count, reason codes) with no client IPs, paths, headers, or request payloads.
