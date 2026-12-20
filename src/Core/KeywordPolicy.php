@@ -94,7 +94,7 @@ final class KeywordPolicy
 
         if (!$pathExists) {
             foreach (self::PROBE_PATH_PATTERNS as $pattern) {
-                if (preg_match($pattern, $rawPath) === 1) {
+                if (RegexGuard::match($pattern, $rawPath) === 1) {
                     return [
                         'block_reason' => 'Keyword block: Inherently suspicious: probe path',
                         'learned_keywords' => $learnedKeywords,

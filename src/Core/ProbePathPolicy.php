@@ -7,6 +7,6 @@ final class ProbePathPolicy
     {
         if ($knownPath) return false;
         $decoded = strtolower(rawurldecode($path));
-        return preg_match('~(^|/)\.(?:env|git|htaccess|htpasswd)(?:/|$)|\.(?:php|asp|aspx|jsp|cgi|bak|sql)(?:/|$)|xmlrpc\.php~i', $decoded) === 1;
+        return RegexGuard::match('~(^|/)\.(?:env|git|htaccess|htpasswd)(?:/|$)|\.(?:php|asp|aspx|jsp|cgi|bak|sql)(?:/|$)|xmlrpc\.php~i', $decoded) === 1;
     }
 }

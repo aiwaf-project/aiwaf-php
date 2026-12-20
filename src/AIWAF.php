@@ -366,7 +366,9 @@ class AIWAF
                 'custom_suspicious_patterns' => (array) $runtimeConfig->get('header_validation.custom_suspicious_patterns', []),
                 'custom_legitimate_patterns' => (array) $runtimeConfig->get('header_validation.custom_legitimate_patterns', []),
                 'max_header_bytes' => (int) $runtimeConfig->get('header_validation.max_header_bytes', 32768),
+                'max_header_count' => (int) $runtimeConfig->get('header_validation.max_header_count', 100),
                 'max_user_agent_length' => (int) $runtimeConfig->get('header_validation.max_user_agent_length', 500),
+                'max_accept_length' => (int) $runtimeConfig->get('header_validation.max_accept_length', 4096),
             ];
 
             $headerIssue = HeaderValidation::validate(
@@ -403,7 +405,8 @@ class AIWAF
         }
 
         if (!$ipExempt && $geoBlockEnabled && $shouldRun('geo_block')) {
-            $countryCode = GeoIP::lookupCountry($ip, null,
+            $geoDbPath = trim((string) $runtimeConfig->get('geo_block.db_path', ''));
+            $countryCode = GeoIP::lookupCountry($ip, $geoDbPath !== '' ? $geoDbPath : null,
                 (int) $runtimeConfig->get('geo_block.cache_seconds', 3600),
                 (string) $runtimeConfig->get('geo_block.cache_prefix', 'aiwaf:geo:'));
             if ($countryCode !== null && $countryCode !== '') {
@@ -558,6 +561,9 @@ class AIWAF
                     'enabled' => (bool) $runtimeConfig->get('uuid_tamper.score_enabled', true),
                     'window_seconds' => (int) $runtimeConfig->get('uuid_tamper.window_seconds', 60),
                     'block_threshold' => (int) $runtimeConfig->get('uuid_tamper.block_threshold', 5),
+                    'malformed_weight' => (int) $runtimeConfig->get('uuid_tamper.malformed_weight', 5),
+                    'not_found_weight' => (int) $runtimeConfig->get('uuid_tamper.not_found_weight', 1),
+                    'success_decay' => (int) $runtimeConfig->get('uuid_tamper.success_decay', 2),
                 ]);
                 if ($uuidDecision['blocked']) {
                     self::deny($ip, 'UUID tampering score=' . $uuidDecision['score'], 403, true, $runtimeConfig);
@@ -567,7 +573,8 @@ class AIWAF
 
         $authenticatedSession = session_status() === PHP_SESSION_ACTIVE
             && \AIWAF\Core\FormTiming::isAuthenticatedSession((array) ($_SESSION ?? []), session_id());
-        if (!$ipExempt && !$authenticated && !$authenticatedSession && $honeypotEnabled
+        $skipHoneypotAuthenticated = (bool) $runtimeConfig->get('honeypot.skip_authenticated', true);
+        if (!$ipExempt && (!$skipHoneypotAuthenticated || (!$authenticated && !$authenticatedSession)) && $honeypotEnabled
             && $shouldRun('honeypot')) {
             $timingAction = null;
             try {
@@ -634,6 +641,9 @@ class AIWAF
                     'enabled' => (bool) $runtimeConfig->get('uuid_tamper.score_enabled', true),
                     'window_seconds' => (int) $runtimeConfig->get('uuid_tamper.window_seconds', 60),
                     'block_threshold' => (int) $runtimeConfig->get('uuid_tamper.block_threshold', 5),
+                    'malformed_weight' => (int) $runtimeConfig->get('uuid_tamper.malformed_weight', 5),
+                    'not_found_weight' => (int) $runtimeConfig->get('uuid_tamper.not_found_weight', 1),
+                    'success_decay' => (int) $runtimeConfig->get('uuid_tamper.success_decay', 2),
                 ];
                 if ($statusCode === 404) {
                     $decision = \AIWAF\Core\UuidTamper::recordUuidSignal($reqIp, 'not_found', $now, $uuidConfig);

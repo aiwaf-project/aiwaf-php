@@ -90,14 +90,14 @@ final class HeaderValidation
 
         if ($trustLegitimateBots) {
             foreach ($legitimatePatterns as $pattern) {
-                if ($userAgent !== '' && preg_match($pattern, $userAgent) === 1) {
+                if ($userAgent !== '' && RegexGuard::match($pattern, $userAgent) === 1) {
                     return null;
                 }
             }
         }
 
         foreach ($suspiciousPatterns as $pattern) {
-            if (preg_match($pattern, $userAgent) === 1) {
+            if (RegexGuard::match($pattern, $userAgent) === 1) {
                 return 'Suspicious user agent: Pattern: ' . trim($pattern, '/i');
             }
         }
@@ -171,28 +171,37 @@ final class HeaderValidation
             return ['HTTP_USER_AGENT', 'HTTP_ACCEPT'];
         }
 
-        // Flat list form: ['HTTP_USER_AGENT', 'HTTP_ACCEPT']
+        // Flat list form: ['HTTP_USER_AGENT', 'HTTP_ACCEPT'] or ['User-Agent', 'Accept']
         if (array_values($requiredHeaders) === $requiredHeaders) {
-            return array_values(array_filter($requiredHeaders, static function ($header): bool {
+            return array_values(array_map([self::class, 'normalizeHeaderName'], array_filter($requiredHeaders, static function ($header): bool {
                 return is_string($header) && $header !== '';
-            }));
+            })));
         }
 
         // Mapping form: ['DEFAULT' => [...], 'GET' => [...], 'POST' => [...]]
         $methodUpper = strtoupper($method);
         if ($methodUpper !== '' && isset($requiredHeaders[$methodUpper]) && is_array($requiredHeaders[$methodUpper])) {
-            return array_values(array_filter($requiredHeaders[$methodUpper], static function ($header): bool {
+            return array_values(array_map([self::class, 'normalizeHeaderName'], array_filter($requiredHeaders[$methodUpper], static function ($header): bool {
                 return is_string($header) && $header !== '';
-            }));
+            })));
         }
 
         if (isset($requiredHeaders['DEFAULT']) && is_array($requiredHeaders['DEFAULT'])) {
-            return array_values(array_filter($requiredHeaders['DEFAULT'], static function ($header): bool {
+            return array_values(array_map([self::class, 'normalizeHeaderName'], array_filter($requiredHeaders['DEFAULT'], static function ($header): bool {
                 return is_string($header) && $header !== '';
-            }));
+            })));
         }
 
         return ['HTTP_USER_AGENT', 'HTTP_ACCEPT'];
+    }
+
+    private static function normalizeHeaderName(string $header): string
+    {
+        $upper = strtoupper(str_replace('-', '_', trim($header)));
+        if ($upper === 'CONTENT_TYPE' || $upper === 'CONTENT_LENGTH' || strpos($upper, 'HTTP_') === 0) {
+            return $upper;
+        }
+        return 'HTTP_' . $upper;
     }
 
     private static function calculateQualityScore(array $server, array $browserHeaders = self::BROWSER_HEADERS): int

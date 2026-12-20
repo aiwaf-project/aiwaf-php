@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+### Anomaly detection & model parity
+
+- **Portable model format and Rust RNG parity:** `IsolationForestAlgorithm` and
+  `IsolationForest` now use `RustStdRng` (matching `aiwaf-rust`'s rules and random stream), read
+  and write Python's portable `model_type`/`model_state` JSON files, and are checked against the
+  shared `tests/fixtures/model_parity_cases.json` fixture (`13f527d`).
+- **Database model storage:** added `AIWAF_MODEL_STORAGE=db` support via `ModelStorage.php`
+  alongside file storage (`13f527d`).
+
+### Training
+
+- **Replay protection receipts:** added `TrainingEvidence.php` with SHA-256 receipts in
+  `training_evidence.json`, matching Rust's tuple format, surviving log rotation and failing
+  closed on corrupt state (`0b726bd`).
+
+### Manifest, audit & Symfony
+
+- **Audit and schema parity:** added `aiwaf: ignore` / `aiwaf: ignore[...]` suppression comments,
+  `nosql` and `template` sinks, `methods_inferred` tracking on guessed route methods, the
+  `#[AiwafInputs]` attribute, Symfony `#[MapRequestPayload]`, `#[MapQueryString]`,
+  `#[MapQueryParameter]`, validator constraints and Form type inference, and Symfony's
+  `AiwafInitCommand` (`b15024d`).
+
+### Configuration & runtime hardening
+
+- **Redis URL and failure mode:** added `RedisConnection` with `AIWAF_REDIS_URL` (`rediss://`
+  TLS support) and `AIWAF_RATE_CACHE_FAILURE_MODE` (`open`/`closed`) (`73c4235`).
+- **Regex engine failure handling:** added `RegexGuard` and `RegexFailure` so HTTP checks fail
+  closed with 503 (or log and allow in `monitor` mode) (`73c4235`).
+- **WebSocket, header, keyword and probe regex guards:** `WebSocketGuard::checkMessage()` and
+  `WebSocketGuard::checkHandshake()` now catch `RegexFailure` (closing with 1011 in `balanced`
+  and `strict`, logging and allowing in `monitor`), and `HeaderValidation`, `KeywordPolicy` and
+  `ProbePathPolicy` now route pattern checks through `RegexGuard`.
+- **Python setting alias parity:** added remaining Python setting aliases in `RuntimeConfig`
+  (`AIWAF_RATE_MAX`, `AIWAF_RATE_WINDOW`, `AIWAF_RATE_CACHE_BACKEND`,
+  `AIWAF_RATE_CACHE_KEY_PREFIX`, `AIWAF_RATE_SOFT_BLOCK_BLACKLIST`, `AIWAF_EXEMPT_PATHS`,
+  `AIWAF_REQUIRED_HEADERS`, `AIWAF_MAX_HEADER_COUNT`, `AIWAF_MAX_ACCEPT_LENGTH`,
+  `AIWAF_MAX_PAGE_TIME`, `AIWAF_HONEYPOT_SKIP_AUTHENTICATED`, `AIWAF_GEOIP_DB_PATH`,
+  `AIWAF_ENABLE_KEYWORD_LEARNING`, `AIWAF_MALICIOUS_KEYWORDS`, `AIWAF_WINDOW_SECONDS`,
+  `AIWAF_UUID_SCORE_MALFORMED_WEIGHT`, `AIWAF_UUID_SCORE_NOT_FOUND_WEIGHT`,
+  `AIWAF_UUID_SCORE_SUCCESS_DECAY`, `AIWAF_MIDDLEWARE_LOGGING`, `AIWAF_LOG_DIR`,
+  `AIWAF_LOG_FORMAT`, `AIWAF_CAPTURE_EXTENDED_REQUEST_INFO`,
+  `AIWAF_EXTENDED_REQUEST_INFO_REDACT_HEADERS`, `AIWAF_CSV_DATA_DIR`, `AIWAF_STORAGE_MODE`,
+  `AIWAF_INPUTS_FILE`) with `diagnose` conflict warnings, wired the new runtime options in
+  `AIWAF.php` and `Config.php`, normalized HTTP header names in `HeaderValidation`, and added
+  `tests/fixtures/settings_aliases.json`.
+
 ## 1.3.0 — 2026-12-18
 
 **Retrain after upgrading.** The feature log now records each client's real burst count (see

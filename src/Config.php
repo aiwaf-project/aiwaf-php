@@ -134,7 +134,7 @@ class Config
         // from the one Artisan commands use (and served to anyone).
         // The access log folder too: in public/ it would be served to anyone.
         $keys = ['manifest_path', 'storage.data_dir', 'storage.db_path', 'rate_limiting.db_path',
-            'logging_middleware.log_dir'];
+            'logging_middleware.log_dir', 'geo_block.db_path'];
         // storage.file_path's default is a marker for "no unified file", not a file.
         $file = $config->get('storage.file_path');
         if (is_string($file) && $file !== 'aiwaf_data.json') {
@@ -142,7 +142,7 @@ class Config
         }
         // Files AIWAF only reads keep PathManifest::resolvePath()'s fallback: the current folder,
         // when only it has the file (a source checkout used from another project).
-        $readOnly = ['manifest_path' => true];
+        $readOnly = ['manifest_path' => true, 'geo_block.db_path' => true];
         foreach (\AIWAF\Core\InputSources::SETTINGS as [, $key]) {
             $keys[] = $key;
             $readOnly[$key] = true;
@@ -182,9 +182,15 @@ class Config
             }
             return is_string($value) && trim($value) !== '';
         };
-        $hasEnvStorage = $envSet('AIWAF_STORAGE_BACKEND');
+        $envPresent = static function (string $name) use ($laravelEnv): bool {
+            $value = \AIWAF\Core\Env::process($name);
+            if ($value === false) {
+                $value = $laravelEnv[$name] ?? false;
+            }
+            return is_string($value);
+        };
+        $hasEnvStorage = $envSet('AIWAF_STORAGE_BACKEND') || $envSet('AIWAF_STORAGE_MODE');
         $overrides = [
-            'exempt_paths' => self::$exemptPaths,
             'known_paths' => self::$knownPaths,
             'rate_limit_per_minute' => self::$rateLimitPerMinute,
             'keyword_detection_threshold' => self::$keywordDetectionThreshold,
@@ -192,8 +198,13 @@ class Config
             'blocked_ips_path' => \AIWAF\Core\Paths::resource('blocked_ips.json'),
             'keyword_store_path' => \AIWAF\Core\Paths::resource('dynamic_keywords.json'),
             'header_min_score' => self::HEADER_MIN_SCORE,
-            'required_headers' => self::REQUIRED_HEADERS,
         ];
+        if (!$envPresent('AIWAF_EXEMPT_PATHS')) {
+            $overrides['exempt_paths'] = self::$exemptPaths;
+        }
+        if (!$envPresent('AIWAF_REQUIRED_HEADERS')) {
+            $overrides['required_headers'] = self::REQUIRED_HEADERS;
+        }
         if (!$hasEnvStorage) {
             $overrides['storage'] = ['backend' => 'file'];
         }
@@ -227,10 +238,10 @@ class Config
         }
         $config->set('profile', $profile);
         if ($profile === 'strict') {
-            if (!$envSet('AIWAF_RATE_MAX_REQUESTS')) {
+            if (!$envSet('AIWAF_RATE_MAX_REQUESTS') && !$envSet('AIWAF_RATE_MAX')) {
                 $config->set('rate_limiting.max_requests', max(1, intdiv((int) $config->get('rate_limiting.max_requests', 20), 2)));
             }
-            if (!$envSet('AIWAF_RATE_FLOOD_THRESHOLD')) {
+            if (!$envSet('AIWAF_RATE_FLOOD_THRESHOLD') && !$envSet('AIWAF_RATE_FLOOD')) {
                 $config->set('rate_limiting.flood_threshold', max(2, intdiv((int) $config->get('rate_limiting.flood_threshold', 40), 2)));
             }
             if (!$envSet('AIWAF_UUID_TAMPER_ENABLED')) $config->set('uuid_tamper.enabled', true);

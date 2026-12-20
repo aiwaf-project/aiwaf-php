@@ -149,7 +149,7 @@ final class WebSocketGuard
             }
             if (strpos($pattern, '*') !== false) {
                 $regex = '/^' . str_replace('\*', '[a-z0-9-]+(?:\.[a-z0-9-]+)*', preg_quote($pattern, '/')) . '$/';
-                if (preg_match($regex, $normalized) === 1) {
+                if (RegexGuard::match($regex, $normalized) === 1) {
                     return true;
                 }
             }
@@ -175,24 +175,32 @@ final class WebSocketGuard
     public function checkHandshake(string $ip, string $path, ?string $origin = null, $subject = null): array
     {
         $rule = null;
-        if (!self::originAllowed($origin, $this->allowedOrigins)) {
-            $rule = 'websocket_origin';
-        } elseif ($this->authorize !== null && !((bool) ($this->authorize)($subject))) {
-            $rule = 'websocket_unauthorized';
+        try {
+            if (!self::originAllowed($origin, $this->allowedOrigins)) {
+                $rule = 'websocket_origin';
+            } elseif ($this->authorize !== null && !((bool) ($this->authorize)($subject))) {
+                $rule = 'websocket_unauthorized';
+            }
+        } catch (RegexFailure $error) {
+            $this->reportRefusal($path, 'regex_failure');
+            if ($this->mode !== 'monitor') {
+                return ['allowed' => false, 'close_code' => 1011, 'rule' => 'regex_failure'];
+            }
+            $rule = 'regex_failure';
         }
 
-        if ($rule === null && $this->maxConnectionsPerIp > 0) {
+        if (($rule === null || $rule === 'regex_failure') && $this->maxConnectionsPerIp > 0) {
             $held = $this->openConnections[$ip] ?? 0;
             if ($held >= $this->maxConnectionsPerIp) {
                 $rule = 'websocket_connection_limit';
             } else {
                 $this->openConnections[$ip] = $held + 1;
             }
-        } elseif ($rule === null) {
+        } elseif ($rule === null || $rule === 'regex_failure') {
             $this->openConnections[$ip] = ($this->openConnections[$ip] ?? 0) + 1;
         }
 
-        if ($rule !== null) {
+        if ($rule !== null && $rule !== 'regex_failure') {
             $this->reportRefusal($path, $rule);
             if ($this->mode !== 'monitor') {
                 return ['allowed' => false, 'close_code' => 1008, 'rule' => $rule];
@@ -249,7 +257,15 @@ final class WebSocketGuard
             return ['allowed' => true, 'close_code' => null, 'rule' => null];
         }
 
-        $rule = self::inspectMessage($message, $this->maxBytes);
+        try {
+            $rule = self::inspectMessage($message, $this->maxBytes);
+        } catch (RegexFailure $error) {
+            $this->reportRefusal($path, 'regex_failure');
+            if ($this->mode !== 'monitor') {
+                return ['allowed' => false, 'close_code' => 1011, 'rule' => 'regex_failure'];
+            }
+            return ['allowed' => true, 'close_code' => null, 'rule' => 'regex_failure'];
+        }
         if ($rule !== null) {
             $this->reportRefusal($path, $rule);
             if ($this->mode !== 'monitor') {
