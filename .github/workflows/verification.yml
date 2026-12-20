@@ -1,0 +1,59 @@
+name: Verification
+
+on:
+  pull_request:
+    paths:
+      - 'src/Core/Sql*.php'
+      - 'src/Core/Rce*.php'
+      - 'src/Core/RouteRisks.php'
+      - 'tools/sql_benchmark.php'
+      - 'fuzz/**'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+jobs:
+  sql-benchmark:
+    name: SQL Benchmark (libinjection + CRS 942)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+          extensions: yaml
+
+      - name: Run SQL benchmark gate
+        run: php tools/sql_benchmark.php --require --misses=10
+
+  fuzz:
+    name: Fuzzing (nikic/php-fuzzer)
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_RUNS: ${{ github.event_name == 'schedule' && '50000' || '5000' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Install php-fuzzer
+        run: composer global require nikic/php-fuzzer --no-interaction --prefer-dist --no-progress
+
+      - name: Fuzz SqlTokenizer
+        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/SqlTokenizerFuzz.php --max-runs="$FUZZ_RUNS"
+
+      - name: Fuzz RcePolicy
+        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RcePolicyFuzz.php --max-runs="$FUZZ_RUNS"
+
+      - name: Fuzz RouteRisks::compileRoute
+        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RouteRisksFuzz.php --max-runs="$FUZZ_RUNS"

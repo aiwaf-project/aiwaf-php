@@ -106,7 +106,7 @@ final class RuntimeConfig
             [$path, $type] = $target;
             // An empty number, switch or JSON value means unset, wherever it came from:
             // AIWAF_RATE_MAX_REQUESTS= is no limit of 0. An empty list still clears the list.
-            if (trim((string) $raw) === '' && !in_array($type, ['list', 'string'], true)) {
+            if (trim((string) $raw) === '' && !in_array($type, ['list', 'string', 'headers'], true)) {
                 continue;
             }
 
@@ -152,7 +152,7 @@ final class RuntimeConfig
             'AIWAF_STORAGE_BACKEND' => ['storage.backend', 'string'],
             'AIWAF_STORAGE_MODE' => ['storage.backend', 'string'],
             'AIWAF_EXEMPT_PATHS' => ['exempt_paths', 'list'],
-            'AIWAF_REQUIRED_HEADERS' => ['required_headers', 'list'],
+            'AIWAF_REQUIRED_HEADERS' => ['required_headers', 'headers'],
             'AIWAF_PROFILE' => ['profile', 'string'],
             'AIWAF_PATH_RULES' => ['path_rules', 'json'],
             'AIWAF_PATH_MANIFEST' => ['manifest_path', 'string'],
@@ -247,6 +247,8 @@ final class RuntimeConfig
             'AIWAF_BLACKLIST_STORE_EXTENDED_INFO' => ['blacklist.store_extended_info', 'bool'],
             'AIWAF_BLOCKLIST_STORE_EXTENDED_INFO' => ['blacklist.store_extended_info', 'bool'],
             'AIWAF_CAPTURE_EXTENDED_REQUEST_INFO' => ['blacklist.store_extended_info', 'bool'],
+            'AIWAF_EXTENDED_REQUEST_INFO_HEADERS' => ['blacklist.capture_headers', 'list'],
+            'AIWAF_EXTENDED_REQUEST_INFO_MAX_BYTES' => ['blacklist.extended_info_max_bytes', 'int'],
             'AIWAF_BLACKLIST_MAX_HEADERS' => ['blacklist.max_headers', 'int'],
             'AIWAF_BLOCKLIST_MAX_HEADERS' => ['blacklist.max_headers', 'int'],
             'AIWAF_BLACKLIST_MAX_HEADER_VALUE_LENGTH' => ['blacklist.max_header_value_length', 'int'],
@@ -509,6 +511,8 @@ final class RuntimeConfig
                 'ip_blocking_enabled' => true,
                 // Save the request's headers, query string and host with each block.
                 'store_extended_info' => false,
+                'capture_headers' => [],
+                'extended_info_max_bytes' => 0,
                 'max_headers' => 50,
                 'max_header_value_length' => 512,
                 'redact_headers' => ['Authorization', 'Cookie', 'Set-Cookie'],
@@ -556,6 +560,23 @@ final class RuntimeConfig
 
         if ($type === 'float') {
             return (float) $value;
+        }
+
+        if ($type === 'headers') {
+            $trimmed = trim($value);
+            if ($trimmed === '') {
+                return [];
+            }
+            if ($trimmed[0] === '{' || $trimmed[0] === '[') {
+                $decoded = json_decode($trimmed, true);
+                if (is_array($decoded)) {
+                    return $decoded;
+                }
+            }
+            $parts = array_map('trim', explode(',', $value));
+            return array_values(array_filter($parts, static function ($part): bool {
+                return $part !== '';
+            }));
         }
 
         if ($type === 'list') {

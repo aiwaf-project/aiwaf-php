@@ -83,5 +83,11 @@ return [
         'schedule_enabled' => env('AIWAF_TRAIN_SCHEDULE_ENABLED', false),
         'schedule_cron' => env('AIWAF_TRAIN_SCHEDULE_CRON', '0 3 * * *'),
     ],
-    'exempt_paths' => ['/favicon.ico', '/robots.txt', '/health', '/healthz', '/status', '/ping', '/metrics'],
+    'exempt_paths' => (static function () use ($list): array {
+        $raw = env('AIWAF_EXEMPT_PATHS');
+        if ($raw === null) {
+            return ['/favicon.ico', '/robots.txt', '/health', '/healthz', '/status', '/ping', '/metrics'];
+        }
+        return $list('AIWAF_EXEMPT_PATHS') ?? [];
+    })(),
 ];

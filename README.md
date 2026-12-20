@@ -17,7 +17,7 @@ AIWAF is a defense-in-depth component. It does not replace secure application co
 - **Cross-file PHP AST injection audit & route schemas**: Statically parses PHP, Laravel (`routes/*.php`, `FormRequest::rules()`), and Symfony (`#[Route]`); framework commands can also read the live router. Generates `.aiwaf/paths.json` manifests enforcing `RouteRisks`, `RouteSchemaPolicy`, `MethodInference`, `RequestDeclarations`, and strict input rules.
 - **Pluggable storage backends (`AIWAF_STORAGE_BACKEND`)**: `memory`, `file`, `csv` (`PolicyCsvStorage` under `AIWAF_DATA_DIR`), and `db` (PDO SQLite).
 - **WebSocket handshake & message guards**: Enforces Origin wildcard checks, authorization hooks, per-IP connection limits, sliding-window message rates, and SQL/RCE frame inspection across `GenericWebSocketAdapter`, `RatchetComponentWrapper`, and `SwooleWebSocketAdapter`.
-- **Framework adapters & PHP 8 attributes**: Laravel (`AiwafServiceProvider` with Composer auto-discovery, publishable `config/aiwaf.php`, middleware alias `'aiwaf'`, Artisan commands), Symfony (`AiwafBundle`, `AiwafSubscriber`, Console commands), and WordPress (`AiwafWordPressAdapter`), plus `#[AiwafExempt]`, `#[AiwafRateLimit]`, `#[AiwafOnly]`, `#[AiwafExcept]`, and `#[AiwafRequire]`.
+- **Framework adapters & PHP 8 attributes**: Laravel (`AiwafServiceProvider` with Composer auto-discovery, publishable `config/aiwaf.php`, middleware alias `'aiwaf'`, Artisan commands, opt-in scheduler), Symfony (`AiwafBundle`, `AiwafSubscriber`, Console commands, opt-in Scheduler provider), WordPress (`AiwafWordPressAdapter`), PSR-15 (`AIWAF\Frameworks\Psr15\AiwafMiddleware` for Slim, Mezzio, Laminas, etc.), plus `#[AiwafExempt]`, `#[AiwafRateLimit]`, `#[AiwafOnly]`, `#[AiwafExcept]`, and `#[AiwafRequire]`.
 - **Six-feature Isolation Forest training & CLI management**: Parses combined/CSV/gzipped access logs, trains a deterministic pure-PHP Isolation Forest, and ships `bin/aiwaf` and `bin/aiwaf-detect`.
 
 ## Requirements
@@ -500,6 +500,11 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_RECORD_INPUTS` | Opt-in live input field JSONL recording | off |
 | `AIWAF_MODEL_CACHE` | How the decoded anomaly model is kept between requests (`auto` \| `apcu` \| `off`) | `auto` |
 | `AIWAF_ACCESS_LOG` / `AIWAF_MIN_TRAIN_LOGS` / `AIWAF_MIN_AI_LOGS` / `AIWAF_FORCE_AI_TRAINING` | Offline training configuration | `""` / `50` / `10000` / `false` |
+| `AIWAF_TRAIN_SCHEDULE_ENABLED` / `AIWAF_TRAIN_SCHEDULE_CRON` | Opt-in scheduled retraining in Laravel's scheduler (`aiwaf:train`) and Symfony Scheduler (`TrainScheduleProvider`) | `false` / `0 3 * * *` |
+| `AIWAF_REQUIRED_HEADERS` | Required headers as comma-separated names (`User-Agent,Accept`) or a JSON per-method map (`{"DEFAULT":["User-Agent"],"POST":["User-Agent","X-Csrf-Token"]}`) | `HTTP_USER_AGENT,HTTP_ACCEPT` |
+| `AIWAF_EXTENDED_REQUEST_INFO_HEADERS` / `_MAX_BYTES` | Flask-compatible extended blocklist header allowlist and total serialized JSON byte cap (`0` = unlimited) | `[]` / `0` |
+| `AIWAF_EXEMPT_PATHS` | Comma-separated exempt request paths (empty clears defaults; respected in Laravel's `config/aiwaf.php` too) | built-in defaults |
+| `AIWAF_STORAGE_MODE` / `AIWAF_CSV_DATA_DIR` / `AIWAF_RATE_MAX` / `AIWAF_RATE_WINDOW` / `AIWAF_RATE_CACHE_BACKEND` / `AIWAF_RATE_CACHE_KEY_PREFIX` / `AIWAF_RATE_SOFT_BLOCK_BLACKLIST` / `AIWAF_MAX_PAGE_TIME` / `AIWAF_HONEYPOT_SKIP_AUTHENTICATED` / `AIWAF_GEOIP_DB_PATH` / `AIWAF_ENABLE_KEYWORD_LEARNING` / `AIWAF_MALICIOUS_KEYWORDS` / `AIWAF_WINDOW_SECONDS` / `AIWAF_UUID_SCORE_MALFORMED_WEIGHT` / `AIWAF_UUID_SCORE_NOT_FOUND_WEIGHT` / `AIWAF_UUID_SCORE_SUCCESS_DECAY` / `AIWAF_MIDDLEWARE_LOGGING` / `AIWAF_LOG_DIR` / `AIWAF_LOG_FORMAT` / `AIWAF_CAPTURE_EXTENDED_REQUEST_INFO` / `AIWAF_EXTENDED_REQUEST_INFO_REDACT_HEADERS` / `AIWAF_INPUTS_FILE` / `AIWAF_MAX_HEADER_COUNT` / `AIWAF_MAX_ACCEPT_LENGTH` | Python/Django/Flask setting aliases (see `tests/fixtures/settings_aliases.json`); `diagnose` warns when both names are set and differ | same as canonical settings |
 | `AIWAF_TELEMETRY_ENABLED` / `AIWAF_TELEMETRY_ENDPOINT` | Opt-in remote rule/init telemetry | `false` / `""` |
 | `DO_NOT_TRACK` / `AIWAF_TELEMETRY` | `DO_NOT_TRACK=1` or `AIWAF_TELEMETRY=off` turns telemetry off even after consent was saved, as in the other AIWAF packages; `AIWAF_TELEMETRY=on` turns it on | unset |
 
@@ -520,7 +525,8 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 ├── resources/                     Bundled default forest model, feature log, & blocklist templates
 ├── tests/                         PHPUnit unit, fixture, HTTP adapter, & runtime integration suites
 ├── examples/sandbox/              Docker Compose testbeds (OWASP Juice Shop + Laravel, Symfony, WordPress)
-└── tools/                         cover-everything.php, test-adapters-matrix.php, validate-all.php
+├── fuzz/                          nikic/php-fuzzer targets (SqlTokenizer, RcePolicy, RouteRisks::compileRoute)
+└── tools/                         check_fixtures.php, sql_benchmark.php, audit_benchmark.php, cover-everything.php, test-adapters-matrix.php, validate-all.php
 ```
 
 ## Deployment Guidance
@@ -550,10 +556,16 @@ Or via Composer scripts:
 
 ```bash
 composer test                                    # PHPUnit suite
+php -d apc.enable_cli=1 vendor/bin/phpunit       # Include APCu tests locally
+php tools/check_fixtures.php                     # Verify shared fixture SHA-256 hashes (add --monorepo=... to also check RceRulesGenerated.php)
+php tools/sql_benchmark.php --require --misses=10 # Measure SQL inspection against pinned libinjection & OWASP CRS 942
+php tools/audit_benchmark.php --source=/path/to/BenchmarkPHP # Score InjectionAnalysis on an OWASP Benchmark checkout
 composer run test-adapters-matrix                # Docker Redis + MariaDB + APCu live matrix
 composer run cover-everything                    # PHPUnit + Juice Shop / Laravel / Symfony / WordPress Docker sandbox
 composer run validate-all                        # Full cover-everything + repeated adapter matrix pipeline
 ```
+
+`src/Core/RceRulesGenerated.php` is generated from `aiwaf-rust`'s `rce.rs` via the monorepo's `scripts/sync_rce_rules.py --php-out src/Core/RceRulesGenerated.php`. Fuzz targets for `nikic/php-fuzzer` live under `fuzz/` (see [`fuzz/README.md`](fuzz/README.md)).
 
 Common script flags:
 - `composer run test-adapters-matrix -- --retries=3 --no-build --keep-up`

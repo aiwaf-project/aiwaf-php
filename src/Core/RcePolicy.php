@@ -11,15 +11,6 @@ final class RcePolicy
 {
     private const MAX_CHARS = 16384;
 
-    private const ENTITIES = [
-        'dollar' => '$', 'lbrace' => '{', 'rbrace' => '}', 'lcub' => '{', 'rcub' => '}',
-        'lpar' => '(', 'rpar' => ')', 'colon' => ':', 'sol' => '/', 'bsol' => '\\',
-        'lt' => '<', 'gt' => '>', 'quot' => '"', 'apos' => "'", 'amp' => '&',
-        'semi' => ';', 'vert' => '|', 'verbar' => '|', 'grave' => '`', 'num' => '#',
-        'percnt' => '%', 'period' => '.', 'lsqb' => '[', 'rsqb' => ']', 'excl' => '!',
-        'quest' => '?', 'equals' => '=', 'commat' => '@', 'lowbar' => '_',
-    ];
-
     private const DOCUMENT_MARKERS = [
         '@type', '$type', '__type', 'dataSourceName', '<java', '<object', '<sorted-set', '<dynamic-proxy',
         'java.beans', '<%', '<?', '["', '\\u',
@@ -387,8 +378,8 @@ final class RcePolicy
                         } elseif ($num !== '' && ctype_digit($num)) {
                             $decoded = self::codepointToUtf8((int) $num);
                         }
-                    } elseif (isset(self::ENTITIES[$body])) {
-                        $decoded = self::ENTITIES[$body];
+                    } elseif (isset(RceRulesGenerated::ENTITIES[$body])) {
+                        $decoded = RceRulesGenerated::ENTITIES[$body];
                     }
                     if ($decoded !== null) {
                         $out .= $decoded;
@@ -525,14 +516,14 @@ final class RcePolicy
             return false;
         }
         for ($i = 0; $i < 8; $i++) {
-            $next = RegexGuard::replace('/\$\{(?:(?:lower|upper)\s*:|[^${}]*?:-)([^${}]*)\}/i', '$1', $value);
-            $next = RegexGuard::replace('/\$\{\s*date\s*:\s*\'([^\']*)\'\s*\}/i', '$1', (string) $next);
+            $next = RegexGuard::replace(RceRulesGenerated::NESTED, '$1', $value);
+            $next = RegexGuard::replace(RceRulesGenerated::DATE, '$1', (string) $next);
             if ($next === $value) {
                 break;
             }
             $value = $next;
         }
-        return RegexGuard::match('/\$\{\s*jndi\s*:\s*(?:ldaps?|rmi|dns|iiop|corba|nis|nds|https?)\s*:/i', $value) === 1;
+        return RegexGuard::match(RceRulesGenerated::LOOKUP, $value) === 1;
     }
 
     private static function mbTake(string $value, int $maxChars): string
@@ -585,98 +576,6 @@ final class RcePolicy
      */
     private static function patterns(): array
     {
-        static $patterns = null;
-        if ($patterns !== null) {
-            return $patterns;
-        }
-        $patterns = [
-            'rce_shellshock' => ['/\(\s*\)\s*\{[^}]*;\s*\}\s*;/'],
-            'rce_serialized_object' => [
-                '/^\s*(?:rO0AB|aced0005|\xac\xed\x00\x05|gASV|AAEAAAD\/\/\/\/\/)/',
-                '/^\s*[OC]:\d+:"[A-Za-z_\\\\][A-Za-z0-9_\\\\]*":\d+:\{/',
-                '/_\$\$ND_FUNC\$\$_/',
-                '/!!(?:python\/(?:object|name|module|apply)|javax?\.|ruby\/object)/',
-                '/"(?:\$|__)type"\s*:\s*"System\.(?:Windows\.Data|Diagnostics|Configuration\.Install|Activities|Security\.Claims|Web\.UI|IO\.FileInfo)/',
-            ],
-            'rce_gadget' => [
-                '~"@type"\s*:\s*"(?:com\.sun\.rowset\.JdbcRowSetImpl|(?:com\.sun\.org\.apache|org\.apache)\.xalan(?:\.internal)?\.xsltc\.trax\.TemplatesImpl|java\.lang\.(?:Class|AutoCloseable|Runtime|ProcessBuilder|Thread)|java\.net\.(?:Inet[46]?Address|URL)|org\.apache\.(?:commons\.(?:configuration2?|collections4?|beanutils)|xbean|shiro\.jndi|tomcat\.dbcp|ibatis|ignite|hadoop)|com\.mchange\.v2\.c3p0|ch\.qos\.logback|oracle\.jdbc|javax\.(?:naming|swing|management|script)|com\.zaxxer\.hikari|org\.springframework\.(?:beans\.factory|context\.support|aop))~',
-                '~\[\s*"(?:com\.sun\.rowset\.JdbcRowSetImpl|org\.springframework\.context\.support\.(?:ClassPath|FileSystem)XmlApplicationContext|ch\.qos\.logback\.core\.db\.(?:JNDIConnectionSource|DriverManagerConnectionSource)|com\.zaxxer\.hikari\.HikariConfig|org\.apache\.xbean\.propertyeditor\.JndiConverter)"\s*,~',
-                '/<(?:java\.lang\.ProcessBuilder|dynamic-proxy|java\.beans\.EventHandler)\b/',
-                '/<object\s+class\s*=\s*["\']java\.lang\.(?:ProcessBuilder|Runtime)["\']/',
-                '~"dataSourceName"\s*:\s*"(?:ldaps?|rmi)://~',
-                '/^\s*(?:com\.sun\.rowset\.JdbcRowSetImpl|(?:com\.sun\.org\.apache|org\.apache)\.xalan(?:\.internal)?\.xsltc\.trax\.TemplatesImpl|ch\.qos\.logback\.core\.db\.(?:JNDIConnectionSource|DriverManagerConnectionSource)|org\.apache\.xbean\.propertyeditor\.JndiConverter|org\.springframework\.context\.support\.(?:ClassPath|FileSystem)XmlApplicationContext|com\.zaxxer\.hikari\.HikariConfig|org\.apache\.shiro\.jndi\.JndiObjectFactory|com\.mchange\.v2\.c3p0\.(?:JndiRefForwardingDataSource|WrapperConnectionPoolDataSource))\s*$/',
-            ],
-            'rce_expression' => [
-                '/%\{\s*\(\s*\#|\#_memberAccess|@java\.lang\.(?:Runtime|ProcessBuilder|System)@|@ognl\.OgnlContext@/i',
-                '/\#context\s*\[\s*[\'"]xwork|\#(?:cmd|cmds|iswin|ros)\s*=/i',
-                '/\bT\s*\(\s*java\.lang\.(?:Runtime|ProcessBuilder|System|Class)\s*\)/i',
-                '/java\.lang\.Runtime[\s\S]*\.getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(|\bRuntime\.getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(/i',
-                '/\bnew\s+(?:java\.lang\.)?ProcessBuilder\s*\(|javax\.script\.ScriptEngineManager/i',
-                '/[\'"]{2}\s*\.\s*getClass\s*\(\s*\)\s*\.\s*forName\s*\(|\.getClass\s*\(\s*\)\s*\.\s*forName\s*\(\s*[\'"]java\.lang/i',
-                '/\bClass\.forName\s*\(\s*[\'"]java\.lang\.(?:Runtime|ProcessBuilder)/i',
-                '/__\$\{[\s\S]*\}__\s*::/i',
-                '/\bclass\.(?:module\.)?classLoader\b|freemarker\.template\.utility\.(?:Execute|ObjectConstructor)/i',
-            ],
-            'rce_template_escape' => [
-                '/__(?:class|mro|base|bases)__\s*(?:\.|\[)[\s\S]*__subclasses__\s*\(/',
-                '/__subclasses__\s*\(\s*\)\s*\[/',
-                '/\b(?:lipsum|cycler|joiner|namespace|url_for|get_flashed_messages|request\.application|config)\s*\.\s*__(?:globals|init__)/',
-                '/__builtins__\s*(?:\.|\[)\s*[\'"]?(?:__import__|eval|exec|open)/',
-                '/__import__\s*\(\s*[\'"](?:os|subprocess|pty|socket|commands|builtins)[\'"]\s*\)/',
-                '/_self\.env\.registerUndefinedFilterCallback/',
-                '/\|\s*(?:filter|map|reduce|sort)\s*\(\s*[\'"](?:system|passthru|exec|shell_exec|popen|proc_open)[\'"]/',
-                '/\{(?:php\}|system\s*\()/',
-                '/\$class\.inspect\s*\(|\#set\s*\(\s*\$\w+\s*=\s*\$\w+\.getClass\s*\(\s*\)/',
-                '/<%\s*import\s+(?:os|subprocess)\b/',
-                '/<%=?\s*(?:system|exec|spawn|IO\.popen|Kernel\.(?:system|exec|spawn))\s*[\(\'"`]|<%=?\s*(?:`|%x)/',
-                '/\brequire\s*\(\s*[\'"](?:node:)?child_process[\'"]\s*\)/',
-                '/\bprocess\s*\.\s*mainModule\b|\bglobal\s*\.\s*process\s*\.\s*(?:binding|mainModule)/',
-                '/\bconstructor\s*\.\s*constructor\s*\(\s*[\'"]|\bFunction\s*\(\s*[\'"]return\s+process\b/',
-            ],
-            'rce_webshell' => [
-                '/\bRuntime\.getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(\s*request\.getParameter/i',
-                '/<%@\s*page\b[^>]*\bimport\s*=\s*["\'][^"\']*java\.(?:io|lang\.Process)/i',
-                '/\bProcess\.Start\s*\(\s*(?:Request|new\s+ProcessStartInfo)/i',
-                '/<%\s*eval\s*\(?\s*request\b|\beval\s*\(\s*Request(?:\.Item)?\s*\[/i',
-                '/\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]+\]\s*\(/i',
-                '/\bcreate_function\s*\(|\bpreg_replace\s*\(\s*[\'"]\/[^\'"]*\/[a-z]*e[a-z]*[\'"]\s*,/i',
-                '/\bbase64_decode\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)/i',
-                '/\b(?:assert|eval)\s*\(\s*(?:base64_decode|gzinflate|gzuncompress|str_rot13)\s*\(/i',
-            ],
-            'rce_script_upload' => [
-                '/\bfilename\s*=\s*"?[^"\r\n;]*\.(?:php[3-8]?|phtml|phar|pht|phps|jspx?|jsw|jsv|jspf|aspx?|ashx|asmx|asa|cer|cshtml|cgi|shtml|htaccess)"?\s*(?:;|\r?\n|$)/i',
-            ],
-            'rce_command_injection' => [
-                '/(?:;|\|\|?|&&|\n)(?:id|\s*(?:whoami|uname\s+-[a-z]+|ifconfig|ipconfig(?:\s+\/all)?|hostname|sleep\s+[0-9]{1,3}|ping\s+-[cn]\s*[0-9]{1,3}\s+[\w.\-]+|nslookup\s+[\w.\-]+|net\s+user|cat\s+\/proc\/self\/environ))\s*(?:[;&|\#]\s*)*$/i',
-                '/[\w\'"\)\]]`(?:id|whoami|uname\s+-a|sleep\s+[0-9]{1,3}|hostname)`/i',
-                '/\$\(\s*(?:sleep\s+[0-9]{1,3}|ping\s+-[cn]|nslookup\s|hostname|ifconfig)[^)]*\)/i',
-            ],
-            'rce_shell_payload' => [
-                '~\/dev\/(?:tcp|udp)\/[A-Za-z0-9.\-]+\/\d+~i',
-                '/\b(?:ba|z|da)?sh\s+-i\s*(?:[<>]|2\s*>)/i',
-                '~\bnc(?:at)?\s+(?:-[a-z]+\s+)*-e\s+/bin/~i',
-                '~\bmkfifo\s+/tmp/~i',
-                '/\bpython[23]?\s+-c\s+[\'"]\s*import\s+(?:socket|pty|os|subprocess)/i',
-                '/\b(?:curl|wget)\s+[^\s|;&]+\s*(?:-\w+\s+[^\s|;&]+\s*)*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b/i',
-                '~\b(?:wget|curl)\s+[^\s;|&]+\s+(?:-\w+\s+)*-[oO]\s+/tmp/~i',
-                '/\$\(\s*(?:curl|wget|nc|ncat|bash|sh|python[23]?|perl|whoami|id|uname)(?:\s[^)]*)?\)/i',
-                '~[;&|\n`]\s*(?:/bin/)?(?:ba|z|da)?sh\s+-c\s~i',
-                '~[;&|\n`]\s*(?:cat|head|tail|more|less|nl|tac)\s+/etc/(?:passwd|shadow|sudoers)\b~i',
-                '~\$\{IFS\}|\bchmod\s+\+?[0-7]*x?\s+/tmp/\w~i',
-                '/[;&|]\s*(?:type|more)\s+[a-z]:\\\\windows\\\\win\.ini/i',
-                '/\bpowershell(?:\.exe)?\s+(?:-\w+\s+)*-(?:enc|encodedcommand|e)\s+[A-Za-z0-9+\/=]{16}/i',
-                '~\bcmd(?:\.exe)?\s+/c\s+(?:powershell|certutil|bitsadmin|mshta)\b~i',
-                '/\bcertutil(?:\.exe)?\s+(?:-f\s+)?-urlcache\b|\bbitsadmin(?:\.exe)?\s+\/transfer\b/i',
-                '/\bmshta(?:\.exe)?\s+(?:https?|vbscript|javascript):|\bregsvr32(?:\.exe)?\s+\/s\s+(?:\/n\s+)?(?:\/u\s+)?\/i:/i',
-                '/\bIEX\s*\(|\bInvoke-Expression\b|\.DownloadString\s*\(|\bNew-Object\s+(?:System\.)?Net\.WebClient\b/i',
-            ],
-            'rce_php' => [
-                '/<\?php/i',
-                '/\b(?:system|passthru|shell_exec|proc_open|popen|pcntl_exec|assert|eval)\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)/i',
-                '~\b(?:php://(?:input|filter/[^\s]*resource=)|expect://|phar://)~i',
-                '~\bdata://text/plain;base64,~i',
-            ],
-        ];
-        return $patterns;
+        return RceRulesGenerated::PATTERNS;
     }
 }

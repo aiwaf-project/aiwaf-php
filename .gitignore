@@ -5,6 +5,7 @@
 
 # PHPUnit & coverage
 .phpunit.result.cache
+.cache/
 coverage/
 
 # IDEs & editors

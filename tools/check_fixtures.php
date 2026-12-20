@@ -68,32 +68,23 @@ foreach ($manifest['fixtures'] as $name => $expectedHash) {
 }
 
 if ($monorepo !== null) {
-    $rustRce = $monorepo . '/rust/crates/aiwaf_core/src/rce.rs';
-    $phpRce = $root . '/src/Core/RcePolicy.php';
-    if (!is_file($rustRce)) {
-        fwrite(STDERR, "MISSING upstream RCE rules: {$rustRce}\n");
+    $syncScript = $monorepo . '/scripts/sync_rce_rules.py';
+    $phpGenerated = $root . '/src/Core/RceRulesGenerated.php';
+    if (!is_file($syncScript)) {
+        fwrite(STDERR, "MISSING upstream RCE sync script: {$syncScript}\n");
         $failures++;
     } else {
-        $rustSource = (string) file_get_contents($rustRce);
-        $start = strpos($rustSource, '// RULES START');
-        $end = strpos($rustSource, '// RULES END');
-        if ($start === false || $end === false || $end <= $start) {
-            fwrite(STDERR, "Could not locate RULES START/END block in {$rustRce}\n");
+        $cmd = 'python3 ' . escapeshellarg($syncScript)
+            . ' --php-out ' . escapeshellarg($phpGenerated)
+            . ' --check 2>&1';
+        $output = [];
+        $code = 0;
+        exec($cmd, $output, $code);
+        if ($code !== 0) {
+            fwrite(STDERR, "DRIFT RceRulesGenerated.php: " . implode("\n", $output) . "\n");
             $failures++;
         } else {
-            $block = substr($rustSource, $start, $end - $start);
-            preg_match_all('/rule\(\s*"([a-z0-9_]+)"/', $block, $rustMatches);
-            $rustRuleIds = array_values(array_unique($rustMatches[1] ?? []));
-            $phpSource = (string) file_get_contents($phpRce);
-            foreach ($rustRuleIds as $ruleId) {
-                if (strpos($phpSource, "'" . $ruleId . "'") === false) {
-                    fwrite(STDERR, "MISSING RCE rule in RcePolicy.php: {$ruleId}\n");
-                    $failures++;
-                }
-            }
-            if ($failures === 0) {
-                echo 'OK   RCE rule IDs (' . count($rustRuleIds) . " rules match rce.rs)\n";
-            }
+            echo "OK   RceRulesGenerated.php (exact match with rce.rs via sync_rce_rules.py)\n";
         }
     }
 }

@@ -20,7 +20,7 @@ final class UuidTamper
         if (strlen($text) !== 36) {
             return false;
         }
-        return preg_match(self::UUID_REGEX, $text) === 1;
+        return RegexGuard::match(self::UUID_REGEX, $text) === 1;
     }
 
     public static function isMalformedUuid($value): bool

@@ -343,6 +343,9 @@ final class SqlTokenizer
 
     private static function isAlpha(string $c): bool
     {
+        if (strlen($c) === 1 && ord($c) >= 0x80) {
+            return false;
+        }
         return RegexGuard::match('/^\p{L}$/u', $c) === 1;
     }
 

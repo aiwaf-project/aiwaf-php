@@ -707,7 +707,7 @@ class AIWAF
             return $query['uuid'];
         }
         foreach (explode('/', trim($path, '/')) as $seg) {
-            if ($seg !== '' && (\AIWAF\Core\UuidTamper::isValidUuid($seg) || preg_match('/^[0-9a-f-]{32,36}$/i', $seg) === 1)) {
+            if ($seg !== '' && (\AIWAF\Core\UuidTamper::isValidUuid($seg) || \AIWAF\Core\RegexGuard::match('/^[0-9a-f-]{32,36}$/i', $seg) === 1)) {
                 return $seg;
             }
         }
@@ -807,6 +807,12 @@ class AIWAF
     {
         $maxHeaders = max(0, (int) $runtimeConfig->get('blacklist.max_headers', 50));
         $maxLength = max(0, (int) $runtimeConfig->get('blacklist.max_header_value_length', 512));
+        $maxBytes = max(0, (int) $runtimeConfig->get('blacklist.extended_info_max_bytes', 0));
+        $captureList = array_values(array_filter(array_map(
+            static fn($h): string => strtolower(trim((string) $h)),
+            (array) $runtimeConfig->get('blacklist.capture_headers', [])
+        ), static fn(string $h): bool => $h !== ''));
+        $captureFilter = $captureList !== [] ? array_flip($captureList) : null;
         // Credentials are always redacted; AIWAF_BLOCKLIST_REDACT_HEADERS adds to them.
         $redact = array_flip(array_map(static fn($h): string => strtolower(trim((string) $h)), array_merge(
             self::ALWAYS_REDACTED_HEADERS,
@@ -830,6 +836,9 @@ class AIWAF
             }
             $name = implode('-', array_map(static fn(string $part): string => ucfirst(strtolower($part)), explode('_', $raw)));
             $lower = strtolower($name);
+            if ($captureFilter !== null && !isset($captureFilter[$lower])) {
+                continue;
+            }
             $headers[$name] = (isset($redact[$lower]) || preg_match(self::CREDENTIAL_NAME, $lower) === 1)
                 ? '[redacted]' : $limit(is_scalar($value) ? (string) $value : '');
         }
@@ -841,6 +850,11 @@ class AIWAF
         $host = (string) ($_SERVER['HTTP_HOST'] ?? '');
         if ($host !== '') {
             $info['host'] = $limit($host);
+        }
+        if ($maxBytes > 0) {
+            while ($info['headers'] !== [] && strlen((string) json_encode($info)) > $maxBytes) {
+                array_pop($info['headers']);
+            }
         }
         return $info;
     }

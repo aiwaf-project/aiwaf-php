@@ -141,6 +141,24 @@ function parseYamlFile(string $path): ?array
     return null;
 }
 
+/** @return array<string, array<string, mixed>>|null */
+function parseYamlDirectoryWithPython(string $dir): ?array
+{
+    $script = 'import glob, json, os, sys, yaml
+out = {}
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.yaml"))):
+    with open(path, "r", encoding="utf-8") as fh:
+        out[path] = yaml.safe_load(fh)
+print(json.dumps(out))';
+    $cmd = 'python3 -c ' . escapeshellarg($script) . ' ' . escapeshellarg($dir) . ' 2>/dev/null';
+    $raw = @shell_exec($cmd);
+    if (!is_string($raw) || trim($raw) === '') {
+        return null;
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
 /** @return array<int, string> */
 function nonCommentLines(string $path): array
 {
@@ -196,14 +214,25 @@ $crsMisses = [];
 $crsFalse = [];
 $crsAvailable = false;
 
-if (function_exists('yaml_parse_file')) {
+$crsYamlDir = $cacheDir . '/crs/tests/regression/tests/REQUEST-942-APPLICATION-ATTACK-SQLI';
+$hasExtYaml = function_exists('yaml_parse_file');
+$crsDocs = null;
+if (!$hasExtYaml) {
     $crsRoot = fetchSource('crs', $cacheDir);
+    $crsDocs = parseYamlDirectoryWithPython($crsRoot . '/tests/regression/tests/REQUEST-942-APPLICATION-ATTACK-SQLI');
+}
+
+if ($hasExtYaml || is_array($crsDocs)) {
+    $crsRoot = $hasExtYaml ? fetchSource('crs', $cacheDir) : ($cacheDir . '/crs');
     $confPath = $crsRoot . '/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf';
     if (is_file($confPath)) {
         $crsAvailable = true;
         $levels = crsLevels((string) file_get_contents($confPath));
-        foreach (glob($crsRoot . '/tests/regression/tests/REQUEST-942-APPLICATION-ATTACK-SQLI/*.yaml') ?: [] as $yamlFile) {
-            $doc = parseYamlFile($yamlFile);
+        $yamlFiles = $hasExtYaml
+            ? (glob($crsRoot . '/tests/regression/tests/REQUEST-942-APPLICATION-ATTACK-SQLI/*.yaml') ?: [])
+            : array_keys($crsDocs);
+        foreach ($yamlFiles as $yamlFile) {
+            $doc = $hasExtYaml ? parseYamlFile($yamlFile) : ($crsDocs[$yamlFile] ?? null);
             if ($doc === null || !isset($doc['rule_id'])) {
                 continue;
             }

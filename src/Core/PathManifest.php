@@ -614,7 +614,7 @@ class PathManifest
                 continue;
             }
             $compiled = RouteRisks::compileRoute($template);
-            if (preg_match($compiled['pattern'], $path) === 1) {
+            if (RegexGuard::match($compiled['pattern'], $path) === 1) {
                 $methods = $entry['methods'] ?? null;
                 if (is_array($methods) && $methods !== []) {
                     return array_values(array_map('strtoupper', array_map('strval', $methods)));

@@ -63,8 +63,23 @@
   commit `b8ac116`), `tools/check_fixtures.php` (also checks `RcePolicy.php` rule IDs against
   `rce.rs` with `--monorepo=...`), and a CI step in `.github/workflows/ci.yml`.
 - **SQL benchmark & fuzz targets:** ported `scripts/sql_benchmark.py` to
-  `tools/sql_benchmark.php` and added `nikic/php-fuzzer` targets under `fuzz/` for
-  `SqlTokenizer`, `RcePolicy`, and `RouteRisks::compileRoute`.
+  `tools/sql_benchmark.php` (with Python PyYAML fallback when `ext-yaml` is absent; passes every
+  floor: libinjection 84,830/85,791 = 98.9%, 1/421 FP; CRS 942 PL1 71%, 0 FP; PL2 42%, 2 FP),
+  ported `scripts/audit_benchmark.py` to `tools/audit_benchmark.php`, added
+  `nikic/php-fuzzer` targets under `fuzz/`, and added `.github/workflows/verification.yml`.
+- **Generated RCE rules:** extended the monorepo's `scripts/sync_rce_rules.py` with `--php-out`
+  and generated `src/Core/RceRulesGenerated.php` from `aiwaf-rust`'s `rce.rs`, removing the
+  hand-copied rules, JNDI patterns, and entity table from `RcePolicy.php`. `tools/check_fixtures.php --monorepo=...`
+  now runs `--check` on `RceRulesGenerated.php`.
+- **Malformed UTF-8 SQL fix:** `SqlTokenizer::isAlpha()` now returns `false` for invalid single
+  high bytes (`>= 0x80`) instead of throwing `RegexFailure` (found by running `sql_benchmark.php`).
+- **Additional config & parity fixes:** Laravel's `config/aiwaf.php` now respects
+  `AIWAF_EXEMPT_PATHS`; `AIWAF_REQUIRED_HEADERS` supports JSON per-method maps; Flask's
+  `AIWAF_EXTENDED_REQUEST_INFO_HEADERS` and `AIWAF_EXTENDED_REQUEST_INFO_MAX_BYTES` are mapped and
+  enforced in `AIWAF::extendedRequestInfo()`; `UuidTamper::isValidUuid()`,
+  `AIWAF::extractUuidCandidate()`, and `PathManifest::routeMethods()` route through `RegexGuard`;
+  and `tests/TestCrossRuntimeParity.php` verifies Python-written `training_evidence.json` replay,
+  portable `model_state` scoring, and round-trip serialization.
 
 ## 1.3.0 — 2026-12-18
 
