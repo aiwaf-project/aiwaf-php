@@ -34,9 +34,13 @@ if (strpos((string) $path, '/schema') !== false) {
 
 if ($adapter === 'laravel') {
     $request = LaravelRequest::createFromGlobals();
-    (new AiwafMiddleware())->handle($request, static function () {
+    $response = (new AiwafMiddleware())->handle($request, static function () {
         return null;
     });
+    if ($response !== null) {
+        $response->send();
+        return;
+    }
 } elseif ($adapter === 'symfony') {
     $kernel = new class implements HttpKernelInterface {
         public function handle(SymfonyRequest $request, int $type = self::MAIN_REQUEST, bool $catch = true): \Symfony\Component\HttpFoundation\Response
@@ -47,6 +51,10 @@ if ($adapter === 'laravel') {
     $request = SymfonyRequest::createFromGlobals();
     $event = new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST);
     (new AiwafSubscriber())->onKernelRequest($event);
+    if ($event->hasResponse()) {
+        $event->getResponse()->send();
+        return;
+    }
 } else {
     AIWAF::protect();
 }

@@ -21,19 +21,22 @@ final class TrustedProxy
     private static $proxyHeaderWarned = false;
 
     /**
-     * Which header a trusted proxy sets (AIWAF_PROXY_HEADER). auto reads X-Forwarded-For, then
-     * X-Real-IP. Naming the one header the proxy writes stops a client from supplying the other,
-     * for example X-Forwarded-For through an nginx that only sets X-Real-IP.
+     * Which header a trusted proxy sets (security.proxy_header given with Config::useSettings(),
+     * else AIWAF_PROXY_HEADER). auto reads X-Forwarded-For, then X-Real-IP. Naming the one header
+     * the proxy writes stops a client from supplying the other, for example X-Forwarded-For
+     * through an nginx that only sets X-Real-IP.
      */
     public static function proxyHeaderMode(): string
     {
-        $mode = strtolower(trim((string) (\AIWAF\Core\Env::get('AIWAF_PROXY_HEADER') ?: 'auto')));
-        if (in_array($mode, ['auto', 'x-forwarded-for', 'x-real-ip'], true)) {
+        $given = \AIWAF\Config::givenSetting('security.proxy_header');
+        $value = $given !== null ? $given : \AIWAF\Core\Env::get('AIWAF_PROXY_HEADER');
+        $mode = strtolower(trim((string) ($value ?: 'auto')));
+        if (in_array($mode, ['auto', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'], true)) {
             return $mode;
         }
         if (!self::$proxyHeaderWarned) {
             self::$proxyHeaderWarned = true;
-            error_log('[AIWAF] Ignoring AIWAF_PROXY_HEADER=' . $mode . '; use auto, x-forwarded-for or x-real-ip');
+            error_log('[AIWAF] Ignoring AIWAF_PROXY_HEADER=' . $mode . '; use auto, x-forwarded-for, x-real-ip or cf-connecting-ip');
         }
         return 'auto';
     }
@@ -49,6 +52,12 @@ final class TrustedProxy
         $peerText = trim((string) ($server['REMOTE_ADDR'] ?? ''));
         $peer = self::normalize($peerText);
         $ranges = self::ranges($configured);
+        if ($mode === 'cf-connecting-ip') {
+            if ($peer === '') return '0.0.0.0';
+            if (!self::inRanges($peer, self::CLOUDFLARE_RANGES) || !self::inRanges($peer, $ranges)) return $peer;
+            $client = trim((string) ($server['HTTP_CF_CONNECTING_IP'] ?? ''));
+            return filter_var($client, FILTER_VALIDATE_IP) !== false ? $client : $peer;
+        }
         if ($peerText !== '' && ($peer === '' || !self::inRanges($peer, $ranges))) {
             $headerName = !empty($server['HTTP_X_FORWARDED_FOR']) ? 'X-Forwarded-For'
                 : (!empty($server['HTTP_X_REAL_IP']) ? 'X-Real-IP' : '');
@@ -99,8 +108,13 @@ final class TrustedProxy
     private static function ranges($configured): array
     {
         if ($configured === null) {
-            $environment = \AIWAF\Core\Env::get('AIWAF_TRUSTED_PROXIES');
-            $configured = $environment === false ? self::DEFAULT_RANGES : $environment;
+            // security.trusted_proxies given with Config::useSettings() (a list or a comma-separated
+            // string), else AIWAF_TRUSTED_PROXIES, else the private ranges.
+            $configured = \AIWAF\Config::givenSetting('security.trusted_proxies');
+            if ($configured === null) {
+                $environment = \AIWAF\Core\Env::get('AIWAF_TRUSTED_PROXIES');
+                $configured = $environment === false ? self::DEFAULT_RANGES : $environment;
+            }
         }
         $entries = is_array($configured) ? $configured : explode(',', (string) $configured);
         $ranges = [];
@@ -117,7 +131,7 @@ final class TrustedProxy
         return $ranges;
     }
 
-    private static function inRanges(string $ip, array $ranges): bool
+    public static function inRanges(string $ip, array $ranges): bool
     {
         $address = inet_pton($ip);
         foreach ($ranges as $range) {

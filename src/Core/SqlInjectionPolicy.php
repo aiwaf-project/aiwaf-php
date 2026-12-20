@@ -86,7 +86,8 @@ final class SqlInjectionPolicy
         string $path,
         int $maxBytes,
         ?string $body = null,
-        array $files = []
+        array $files = [],
+        bool $editorCode = false
     ): ?array {
         if (($uploadRule = MultipartPolicy::inspectUploads($files)) !== null) {
             return [
@@ -100,7 +101,7 @@ final class SqlInjectionPolicy
         $bodyBytes = $body ?? '';
 
         if ($queryBytes !== '' || $bodyBytes !== '') {
-            $found = self::inspectSql($queryBytes, $bodyBytes, $maxBytes, false);
+            $found = self::walkSql($queryBytes, $bodyBytes, $maxBytes, false, true, $editorCode);
             if ($found !== null) {
                 return ['rule' => $found[0], 'status' => $found[1], 'source' => 'payload'];
             }
@@ -319,7 +320,7 @@ final class SqlInjectionPolicy
     /**
      * @return array{0:string, 1:int}|null
      */
-    private static function walkSql(string $query, string $body, int $budget, bool $exhausted, bool $fields): ?array
+    private static function walkSql(string $query, string $body, int $budget, bool $exhausted, bool $fields, bool $editorCode = false): ?array
     {
         if ($exhausted) {
             return ['payload_inspection_limit', 413];
@@ -328,7 +329,7 @@ final class SqlInjectionPolicy
         // Stack items: ['type' => 'bytes'|'text'|'json', 'data' => mixed, 'depth' => int]
         $stack = [
             ['type' => 'bytes', 'data' => $query, 'depth' => 0],
-            ['type' => 'bytes', 'data' => $body, 'depth' => 0],
+            ['type' => 'bytes', 'data' => $body, 'depth' => 0, 'editor' => $editorCode],
         ];
         $bytes = 0;
         $nodes = 0;
@@ -389,12 +390,12 @@ final class SqlInjectionPolicy
                     }
                     if ($parsedJson !== null) {
                         $bytes += $rawLen;
-                        $stack[] = ['type' => 'json', 'data' => $parsedJson, 'depth' => $depth + 1];
+                        $stack[] = ['type' => 'json', 'data' => $parsedJson, 'depth' => $depth + 1, 'editor' => $item['editor'] ?? false];
                         continue;
                     }
                 }
 
-                $stack[] = ['type' => 'text', 'data' => $raw, 'depth' => $depth + 1];
+                $stack[] = ['type' => 'text', 'data' => $raw, 'depth' => $depth + 1, 'editor' => $item['editor'] ?? false];
             } elseif ($item['type'] === 'text') {
                 $text = (string) $item['data'];
                 $bytes += strlen($text);
@@ -433,7 +434,7 @@ final class SqlInjectionPolicy
                         return ['payload_inspection_limit', 413];
                     }
                     if ($parsedJson !== null) {
-                        $stack[] = ['type' => 'json', 'data' => $parsedJson, 'depth' => $depth + 1];
+                        $stack[] = ['type' => 'json', 'data' => $parsedJson, 'depth' => $depth + 1, 'editor' => $item['editor'] ?? false];
                         $parsed = true;
                     }
                 }
@@ -441,8 +442,15 @@ final class SqlInjectionPolicy
                 if (!$parsed && $trimDecoded !== '' && $trimDecoded[0] === '<') {
                     $xmlValues = self::xmlValues($decoded);
                     if ($xmlValues !== []) {
-                        foreach ($xmlValues as $val) {
-                            $stack[] = ['type' => 'text', 'data' => $val, 'depth' => $depth + 1];
+                        $code = [];
+                        if (!empty($item['content'])) {
+                            RegexGuard::matchAll('~<code>([^<>]+)</code>~i', $decoded, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+                            foreach ($matches as $match) {
+                                $code[$match[1][1]] = true;
+                            }
+                        }
+                        foreach ($xmlValues as $offset => $val) {
+                            $stack[] = ['type' => 'text', 'data' => $val, 'depth' => $depth + 1, 'code' => isset($code[$offset])];
                         }
                         $parsed = true;
                     }
@@ -454,9 +462,11 @@ final class SqlInjectionPolicy
 
                     $rule = ($useFields ? RcePolicy::classifyFields($text) : null)
                         ?? RcePolicy::classify($decoded)
-                        ?? ($kept !== $decoded ? RcePolicy::classify($kept) : null)
-                        ?? ($useFields ? SqlTokenizer::classifyFields($decoded) : SqlTokenizer::classify($decoded))
+                        ?? ($kept !== $decoded ? RcePolicy::classify($kept) : null);
+                    if ($rule === null && empty($item['code'])) {
+                        $rule = ($useFields ? SqlTokenizer::classifyFields($decoded) : SqlTokenizer::classify($decoded))
                         ?? ($kept !== $decoded ? ($useFields ? SqlTokenizer::classifyFields($kept) : SqlTokenizer::classify($kept)) : null);
+                    }
 
                     if ($rule !== null) {
                         return [$rule, 403];
@@ -483,10 +493,11 @@ final class SqlInjectionPolicy
                     }
                     foreach ($node['entries'] as [$k, $v]) {
                         $stack[] = ['type' => 'text', 'data' => (string) $k, 'depth' => $depth + 1];
-                        $stack[] = ['type' => 'json', 'data' => $v, 'depth' => $depth + 1];
+                        $stack[] = ['type' => 'json', 'data' => $v, 'depth' => $depth + 1,
+                            'content' => !empty($item['editor']) && $k === 'content'];
                     }
                 } elseif ($node['kind'] === 'text') {
-                    $stack[] = ['type' => 'text', 'data' => (string) $node['value'], 'depth' => $depth];
+                    $stack[] = ['type' => 'text', 'data' => (string) $node['value'], 'depth' => $depth, 'content' => $item['content'] ?? false];
                 }
             }
 
@@ -679,11 +690,13 @@ final class SqlInjectionPolicy
      */
     private static function xmlValues(string $text): array
     {
-        if (RegexGuard::matchAll('/=\s*"([^"]*)"|=\s*\'([^\']*)\'|>([^<]+)</', $text, $matches, PREG_SET_ORDER) < 1) {
+        if (RegexGuard::matchAll('/=\s*"([^"]*)"|=\s*\'([^\']*)\'|>([^<]+)</', $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) < 1) {
             return [];
         }
         $values = [];
         foreach ($matches as $m) {
+            $offset = $m[0][1] + 1;
+            $m = array_column($m, 0);
             $val = '';
             if (isset($m[1]) && $m[1] !== '') {
                 $val = $m[1];
@@ -694,7 +707,7 @@ final class SqlInjectionPolicy
             }
             $val = trim($val);
             if ($val !== '') {
-                $values[] = $val;
+                $values[$offset] = $val;
                 if (count($values) >= 512) {
                     break;
                 }

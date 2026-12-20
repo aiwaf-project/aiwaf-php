@@ -85,6 +85,92 @@ final class TestWordPressAdapter extends TestCase
         return implode("\n", $out);
     }
 
+    public function testWordPressEntryPointsAndPermalinks(): void
+    {
+        $root = $this->tmpDir . '/site';
+        mkdir($root . '/wp-admin', 0700, true);
+        foreach (['index.php', 'wp-admin/admin-ajax.php', 'wp-login.php', 'wp-config.php'] as $file) {
+            touch($root . '/' . $file);
+        }
+        $adapter = \AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::class;
+        foreach (['/wp-admin/', '/wp-admin/admin-ajax.php', '/wp-login.php', '/index.php/news/'] as $path) {
+            self::assertTrue($adapter::knownPath($path, $root), $path);
+        }
+        foreach (['/wp-config.php', '/wp-admin/%2e%2e/wp-login.php', '/wp-content/plugins/fake/shell.php',
+            '/index.php/fake.php', '/wp-login.php.bak'] as $path) {
+            self::assertFalse($adapter::knownPath($path, $root), $path);
+        }
+    }
+
+    public function testEditorCodeDoesNotExemptOtherFields(): void
+    {
+        $sql = '<code>SELECT * FROM users WHERE id=1</code>';
+        $inspect = static function (array $fields, bool $editor) {
+            return \AIWAF\Core\SqlInjectionPolicy::inspectDetailed([], [], [], '/', 65536, json_encode($fields), [], $editor);
+        };
+        self::assertNotNull($inspect(['content' => $sql], false));
+        self::assertNull($inspect(['content' => $sql], true));
+        self::assertNotNull($inspect(['content' => $sql, 'title' => $sql], true));
+        self::assertNotNull($inspect(['content' => $sql . '<p>SELECT * FROM users WHERE id=1</p>'], true));
+        self::assertNotNull($inspect(['content' => '<code>${jndi:ldap://example.invalid/a}</code>'], true));
+    }
+
+    public function testEditorRequiresNonceAndPostPermission(): void
+    {
+        self::assertSame('001', $this->child(<<<'PHP'
+function wp_verify_nonce($nonce, $action) { return $nonce === 'valid' && $action === 'wp_rest'; }
+function current_user_can($cap, $id) { return $cap === 'edit_post' && $id === 12; }
+foreach ([['invalid',12], ['valid',13], ['valid',12]] as [$nonce, $id]) {
+    $_SERVER['HTTP_X_WP_NONCE'] = $nonce;
+    echo (int) \AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::canEditCode('/wp-json/wp/v2/posts/' . $id, 'POST');
+}
+PHP
+        ));
+    }
+
+    public function testSubPathsSubdirectorySitesAndMovedContent(): void
+    {
+        $root = $this->tmpDir . '/blogroot';
+        $content = $this->tmpDir . '/content';
+        mkdir($root . '/wp-admin', 0700, true);
+        mkdir($content . '/plugins/shop', 0700, true);
+        foreach (['wp-login.php', 'wp-admin/admin-ajax.php'] as $file) {
+            touch($root . '/' . $file);
+        }
+        touch($content . '/plugins/shop/endpoint.php');
+        $out = $this->child(sprintf(<<<'PHP'
+define('WP_CONTENT_DIR', %s);
+function site_url($p = '') { return 'https://example.test/site2' . $p; }
+function network_site_url($p = '') { return 'https://example.test' . $p; }
+function content_url() { return 'https://example.test/assets'; }
+$a = \AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::class;
+foreach (['/site2/wp-login.php', '/site2/wp-admin/admin-ajax.php', '/wp-login.php', '/assets/plugins/shop/endpoint.php',
+          '/other/wp-login.php', '/assets/plugins/shop/fake.php', '/assets/uploads/x.php'] as $path) {
+    echo (int) $a::knownPath($path, %s);
+}
+PHP, var_export($content, true), var_export($root, true)));
+        self::assertSame('1111000', $out);
+    }
+
+    public function testEditorRouteFromRestRouteAndSubPaths(): void
+    {
+        self::assertSame('1101', $this->child(<<<'PHP'
+function wp_verify_nonce($nonce, $action) { return true; }
+function current_user_can($cap, $id = null) { return true; }
+function rest_url() { return 'https://example.test/blog/wp-json/'; }
+$_SERVER['HTTP_X_WP_NONCE'] = 'valid';
+$a = \AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::class;
+echo (int) $a::canEditCode('/blog/wp-json/wp/v2/posts/12', 'POST');
+$_GET['rest_route'] = '/wp/v2/pages/3';
+echo (int) $a::canEditCode('/blog/index.php', 'POST');
+$_GET['rest_route'] = '/wp/v2/users/3';
+echo (int) $a::canEditCode('/blog/index.php', 'POST');
+unset($_GET['rest_route']);
+echo (int) $a::canEditCode('/blog/wp-json/wp/v2/posts', 'PUT');
+PHP
+        ));
+    }
+
     public function testWordPressAdapterLeavesWpCliAlone(): void
     {
         $out = $this->child(

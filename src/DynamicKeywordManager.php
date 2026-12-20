@@ -5,7 +5,9 @@ use AIWAF\Core\StorageBackend;
 
 class DynamicKeywordManager
 {
-    private const DEFAULT_KEYWORDS = ['admin', '.env', '.git'];
+    // Not "admin": it names real routes (/wp-admin/, /author/admin/, /admin/) and the Python package
+    // lists it as a legitimate word; seeding it here refused every unknown path containing it.
+    private const DEFAULT_KEYWORDS = ['.env', '.git'];
 
     public static function detect(string $path): int
     {

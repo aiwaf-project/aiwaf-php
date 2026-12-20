@@ -160,6 +160,25 @@ final class TestStorageDriverAndRefusals extends TestCase
         self::assertArrayNotHasKey('203.0.113.42', $this->driver->blocks);
     }
 
+    public function testSqlMonitorReportsOnceWithoutBlockingEvenOnBalancedSites(): void
+    {
+        $events = [];
+        AIWAF::onRefusal(static function (array $event) use (&$events): void {
+            $events[] = $event;
+        });
+        $_SERVER['QUERY_STRING'] = 'id=1%27%20OR%201=1--';
+        $settings = $this->onlyHeaderChecks('balanced');
+        $settings['ip_keyword_block'] = ['enabled' => true, 'sql_injection_mode' => 'monitor'];
+        Config::useSettings($settings);
+        self::assertNull($this->send('203.0.113.43', true));
+        self::assertCount(1, $events);
+        self::assertSame('sql_injection', $events[0]['rule']);
+        self::assertSame(403, $events[0]['status']);
+        self::assertTrue($events[0]['monitor']);
+        self::assertFalse($events[0]['blocklisted']);
+        self::assertArrayNotHasKey('203.0.113.43', $this->driver->blocks);
+    }
+
     private function onlyHeaderChecks(string $profile): array
     {
         return [

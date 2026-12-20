@@ -19,6 +19,9 @@ class Config
 
     /** @var array<string, mixed> Settings given in code with useSettings(). */
     private static array $settings = [];
+
+    /** @var array<string, mixed>|null Those settings as dotted paths to values, once worked out. */
+    private static ?array $givenPaths = null;
     /** @deprecated Paths are resolved by \AIWAF\Core\Paths; these name the in-repository defaults. */
     public const FEATURE_LOG = __DIR__ . '/../resources/request_features.csv';
 
@@ -48,6 +51,18 @@ class Config
     public static function useSettings(array $settings): void
     {
         self::$settings = $settings;
+        self::$givenPaths = null;
+    }
+
+    /**
+     * The value given with useSettings() for one dotted path, or null when none was given. For
+     * the few settings read outside the runtime config (the trusted proxies, say).
+     *
+     * @return mixed
+     */
+    public static function givenSetting(string $path)
+    {
+        return self::givenSettings()[$path] ?? null;
     }
 
     /**
@@ -57,6 +72,9 @@ class Config
      */
     private static function givenSettings(): array
     {
+        if (self::$givenPaths !== null) {
+            return self::$givenPaths;
+        }
         $flat = [];
         $walk = static function (string $prefix, array $values) use (&$walk, &$flat): void {
             foreach ($values as $key => $value) {
@@ -69,7 +87,7 @@ class Config
             }
         };
         $walk('', self::$settings);
-        return $flat;
+        return self::$givenPaths = $flat;
     }
 
     /**

@@ -24,6 +24,9 @@ class Utils
 
     public static function log(string $message): void
     {
+        if (\AIWAF\Core\Env::get('AIWAF_ERROR_LOG') === '0') {
+            return;
+        }
         error_log('[AIWAF] ' . $message);
     }
 

@@ -462,7 +462,7 @@ Config::useSettings([
 ]);
 ```
 
-These settings win over every other layer, and the profile's defaults never change a value given here. A list replaces the default list. Each call replaces the previous settings; `Config::useSettings([])` clears them.
+These settings win over every other layer, and the profile's defaults never change a value given here. The trusted proxies can be given here too, as `security.trusted_proxies` (a list, or a comma-separated string, of ranges, `default` and `cloudflare`; an empty list trusts no proxy) and `security.proxy_header`. A list replaces the default list. Each call replaces the previous settings; `Config::useSettings([])` clears them.
 
 ### Key Environment Variables
 
@@ -476,8 +476,8 @@ These settings win over every other layer, and the profile's defaults never chan
 | `AIWAF_MODEL_PATH` | Forest JSON path when model storage is `file` | `<resource_dir>/forest_model.json` |
 | `AIWAF_TRAINING_STATE_DIR` | Directory shared with Python for training receipts and trainer lock | resource directory |
 | `AIWAF_DATA_DIR` | `storage.data_dir` | `aiwaf_data` |
-| `AIWAF_TRUSTED_PROXIES` | Trusted proxy CIDRs (`default`, `cloudflare`, custom CSV) | `default` |
-| `AIWAF_PROXY_HEADER` | `auto` \| `x-forwarded-for` \| `x-real-ip` | `auto` |
+| `AIWAF_TRUSTED_PROXIES` | Trusted proxy CIDRs (`default`, `cloudflare`, custom CSV); in code, `security.trusted_proxies` | `default` |
+| `AIWAF_PROXY_HEADER` | `auto` \| `x-forwarded-for` \| `x-real-ip`; in code, `security.proxy_header` | `auto` |
 | `AIWAF_MAX_BODY_BYTES` | `security.max_body_bytes` (HTTP 413 limit) | `1048576` |
 | `AIWAF_SQL_INJECTION_MODE` | `ip_keyword_block.sql_injection_mode` (`block` \| `monitor` \| `off`) | `block` |
 | `AIWAF_PAYLOAD_MAX_BYTES` | `ip_keyword_block.payload_max_bytes` | `65536` |

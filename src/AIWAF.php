@@ -6,6 +6,7 @@ use AIWAF\Adapters\InMemoryAdapter;
 use AIWAF\Core\Constants;
 use AIWAF\Core\Exemptions;
 use AIWAF\Core\GeoIP;
+use AIWAF\Frameworks\WordPress\AiwafWordPressAdapter as WordPress;
 use AIWAF\Core\HeaderValidation;
 use AIWAF\Core\Logs;
 use AIWAF\Core\RuntimeUtils;
@@ -92,6 +93,7 @@ class AIWAF
             'path' => Utils::getRequestPath(),
             'method' => strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
             'monitor' => self::$monitorMode,
+            'anomaly_score' => self::$requestContext['anomaly_score'] ?? null,
             'blocklisted' => false,
             'time' => microtime(true),
         ];
@@ -379,7 +381,9 @@ class AIWAF
             if ($unreadableBody) {
                 $sqlDetailed = ['rule' => 'payload_inspection_limit', 'status' => 413, 'source' => 'payload'];
             } else {
-                $sqlDetailed = \AIWAF\Core\SqlInjectionPolicy::inspectDetailed($_SERVER, $_GET, $_POST, $path, $inspectionLimit, $rawBody, $_FILES);
+                $sqlDetailed = \AIWAF\Core\SqlInjectionPolicy::inspectDetailed($_SERVER, $_GET, $_POST, $path, $inspectionLimit, $rawBody, $_FILES,
+                    defined('ABSPATH') && $authenticated && $contentType === 'application/json'
+                    && WordPress::canEditCode($path, $method));
             }
         }
 
@@ -408,6 +412,13 @@ class AIWAF
             Utils::log('SQL inspection ' . $sqlDetailed['rule'] . ': ' . $ip);
             if ($sqlMode === 'block' && !$ipExempt) {
                 self::deny($ip, $sqlDetailed['rule'], (int) $sqlDetailed['status'], false, $runtimeConfig, 'sql_injection');
+            } elseif ($sqlMode === 'monitor' && !$ipExempt) {
+                // SQL can be monitored independently of the site's enforcement profile.
+                \AIWAF\Core\Telemetry::countRuntimeRule('sql_injection', 'php', 'monitor');
+                self::notifyRefusal([
+                    'ip' => $ip, 'status' => (int) $sqlDetailed['status'],
+                    'rule' => 'sql_injection', 'reason' => $sqlDetailed['rule'], 'monitor' => true,
+                ]);
             }
         }
 
@@ -548,6 +559,8 @@ class AIWAF
             }
 
             if ($anomalous === true) {
+                $score = $iso->scoreSamples([$featureVector])[0];
+                self::$requestContext['anomaly_score'] = $score;
                 if (self::shouldBlockAfterAnomalyPrediction($featureVector)) {
                     $staticKeywords = ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'];
                     $pathExistsFn = static function (string $candidatePath) use ($knownPaths, $manifestRoutes): bool {
@@ -635,7 +648,8 @@ class AIWAF
                 'safe_prefixes' => [],
                 'malicious_keywords' => (array) $runtimeConfig->get('ip_keyword_block.malicious_keywords', []),
                 'is_malicious_context' => static function (string $seg) use ($path): bool {
-                    return TrainingLogic::isMaliciousContext($path, $seg, '404', ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager']);
+                    // Request status is unknown pre-handler; do not treat benign >50-char paths as 404 probes.
+                    return TrainingLogic::isMaliciousContext($path, $seg, '', ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager']);
                 },
             ]);
             if ($kwDecision['learned_keywords'] !== []) {
@@ -707,6 +721,13 @@ class AIWAF
      * updates rolling per-IP history, applies post-response UuidTamper 404/<400 signals,
      * and writes HTTP access log entries when logging_middleware is enabled.
      */
+    public static function recordResponseOnce(int $statusCode): void
+    {
+        if (!(self::$requestContext['response_recorded'] ?? true)) {
+            self::recordResponse($statusCode);
+        }
+    }
+
     public static function recordResponse(
         int $statusCode,
         ?float $responseTime = null,
@@ -1854,6 +1875,10 @@ class AIWAF
             } catch (\Throwable $e) {
                 // Fallback to known-path matching if resolver fails.
             }
+        }
+
+        if (defined('ABSPATH') && WordPress::knownPath($path, ABSPATH)) {
+            return true;
         }
 
         $candidate = self::normalizePath($path);

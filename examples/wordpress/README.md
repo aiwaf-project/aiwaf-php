@@ -12,25 +12,27 @@ Create `wp-content/mu-plugins/aiwaf-bootstrap.php`:
 
 declare(strict_types=1);
 
-use AIWAF\AIWAF;
-use AIWAF\Adapters\InMemoryAdapter;
-use AIWAF\RateLimiter;
-
 require_once WP_CONTENT_DIR . '/vendor/autoload.php';
+\AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::register();
+```
 
-AIWAF::setPathExistsResolver(static function (string $path): bool {
-    $candidate = '/' . ltrim((string) strtok($path, '?'), '/');
-    $known = ['/wp-json', '/wp-content', '/wp-includes'];
-    foreach ($known as $prefix) {
-        if ($candidate === $prefix || strpos($candidate, $prefix . '/') === 0) {
-            return true;
-        }
-    }
-    return false;
-});
+The adapter checks WordPress entry points on disk under ABSPATH. A custom path resolver takes precedence.
+For REST post and page saves, only text inside plain `<code>` tags in JSON `content` may contain SQL.
+This requires a logged-in editor, a valid X-WP-Nonce and permission to edit that post or page.
+The adapter records the response at shutdown. Custom hooks can call `AIWAF\AIWAF::recordResponseOnce($status)`.
+Set `AIWAF_ERROR_LOG=0` to silence messages from Utils::log, including backend errors. Refusal listeners still run.
 
-RateLimiter::initAdapter(new InMemoryAdapter());
-AIWAF::protect();
+### Storage
+
+Set AIWAF_RESOURCE_DIR and AIWAF_DATA_DIR to absolute writable directories outside the web root.
+The fallback under wp-content/uploads has a random name. nginx can serve its files if the URL is known.
+For existing installations add a rule before other regex locations, adjusting the uploads path as needed.
+An existing ^~ uploads location must enforce the denial itself.
+
+```nginx
+location ~* ^/wp-content/uploads/aiwaf(?:-[a-f0-9]{24})?(?:/|$) {
+    deny all;
+}
 ```
 
 ## 2. WP-CLI trainer command

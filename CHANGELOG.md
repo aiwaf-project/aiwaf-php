@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.5.0 — 2026-12-20
+
+WordPress support needed by the AIWAF WordPress plugin.
+
+- **WordPress entry points are known paths:** when `ABSPATH` is defined, a request for a file
+  WordPress serves (`wp-login.php`, `wp-cron.php`, `xmlrpc.php`, `wp-comments-post.php`, anything
+  under `wp-admin`, `wp-includes`, the plugin and theme folders, and `index.php/…` permalinks) counts
+  as a known path when that file exists. Before, every `.php` request without a route manifest was
+  refused as a probe, including sign-in, the dashboard, admin-ajax and WP-Cron. Backups, logs, dot
+  files and anything under uploads still count as unknown. Sites under a sub-path and subdirectory
+  network sites are matched after their URL path (`site_url()`, `network_site_url()`), and plugin and
+  theme files are found through `content_url()` and `WP_CONTENT_DIR` when the content folder moved.
+  A custom path resolver still wins.
+- **SQL examples in posts:** for a REST save of a post or page by a signed-in user with a valid
+  `X-WP-Nonce` and permission to edit it (the route is read from `?rest_route=` too, and under the
+  REST prefix `rest_url()` gives), text inside plain `<code>` tags in the JSON `content`
+  field is not checked for SQL. Other fields, other markup and the command-injection checks are
+  unchanged.
+- **`admin` is no longer a built-in learned keyword.** It refused any unknown path containing it,
+  such as `/author/admin/`. The Python package treats it as a legitimate word.
+- **Keyword checks during a request** no longer treat a long path as a 404 probe, because the
+  response status isn't known yet.
+- **SQL monitor mode reports:** with `ip_keyword_block.sql_injection_mode` set to `monitor`, a
+  match is passed to `AIWAF::onRefusal()` listeners as a monitor event. Refusal events also carry
+  `anomaly_score` when the anomaly model scored the request.
+- **New:** `AIWAF::recordResponseOnce($status)`, which records the response unless it was already
+  recorded; the WordPress adapter uses it at shutdown.
+- **New:** `AiwafWordPressAdapter::knownPath()` and `AiwafWordPressAdapter::canEditCode()`.
+- **Quieter logs:** `AIWAF_ERROR_LOG=0` silences the library's `[AIWAF]` messages. Refusal
+  listeners still run.
+- **Training under WordPress** no longer forks worker processes, so a WP-Cron or admin request
+  isn't split into child processes.
+- **Trusted proxies from code:** `Config::useSettings()` now takes `security.trusted_proxies` (a
+  list, or a comma-separated string, of ranges, `default` and `cloudflare`) and
+  `security.proxy_header`, the names the Java package uses. Before, these came only from the
+  `AIWAF_TRUSTED_PROXIES` and `AIWAF_PROXY_HEADER` environment variables. Given in code, they win
+  over the variables. `Config::givenSetting($path)` returns one value given with `useSettings()`.
+- **Examples:** the WordPress bootstrap now registers the adapter instead of its own path list,
+  and the README shows an nginx rule that denies the fallback data folder under uploads. The HTTP
+  parity sandbox sends the Laravel and Symfony refusal responses.
+
 ## 1.4.0 — 2026-12-20
 
 - **Storage the application supplies:** implement `AIWAF\Core\StorageDriver` and register it with

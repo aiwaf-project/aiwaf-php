@@ -48,7 +48,7 @@ final class Training
 
         $chunks = array_chunk($records, $chunkSize);
 
-        if (function_exists('pcntl_fork') && function_exists('pcntl_wait')) {
+        if (!defined('ABSPATH') && function_exists('pcntl_fork') && function_exists('pcntl_wait')) {
             $parallel = self::extractWithForks($chunks, $staticKeywords, $maxWorkers, $extractFn);
             if ($parallel !== null) {
                 return $parallel;
