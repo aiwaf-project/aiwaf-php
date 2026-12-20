@@ -11,6 +11,7 @@ use AIWAF\AIWAF;
  * Register as a Messenger handler (e.g. with #[AsMessageHandler]) when using
  * Symfony Scheduler.
  */
+#[\Symfony\Component\Messenger\Attribute\AsMessageHandler]
 final class TrainMessageHandler
 {
     /** @var callable */

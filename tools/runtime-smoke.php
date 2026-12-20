@@ -12,6 +12,17 @@ use AIWAF\IPBlocker;
 
 $dir = sys_get_temp_dir() . '/aiwaf_smoke_' . bin2hex(random_bytes(4));
 putenv('AIWAF_RESOURCE_DIR=' . $dir);
+// Removed however the script ends.
+register_shutdown_function(static function () use ($dir): void {
+    if (!is_dir($dir)) {
+        return;
+    }
+    $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($items as $item) {
+        $item->isDir() && !$item->isLink() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+    }
+    @rmdir($dir);
+});
 putenv('AIWAF_STORAGE_BACKEND=memory');
 putenv('AIWAF_DISABLE_AI=1');
 putenv('AIWAF_PROFILE=monitor');

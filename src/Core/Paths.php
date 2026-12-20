@@ -59,7 +59,7 @@ final class Paths
         if ($content === null) {
             return $root;
         }
-        return self::$wordPressRoots[$content] ??= self::wordPressDataRoot($content);
+        return self::$wordPressRoots[$content . "\0" . $root] ??= self::wordPressDataRoot($content, $root);
     }
 
     /** The wp-content folder when $root is a plugin, theme or other folder WordPress serves. */
@@ -100,25 +100,77 @@ final class Paths
 
     /**
      * <content>/uploads/aiwaf-<random>: WordPress keeps uploads/ writable and across updates. It
-     * is served, so the name can't be guessed, and Apache is told to refuse it. Every process
-     * uses the first such folder, so two created at once still end up sharing one.
+     * is served, so the name can't be guessed, Apache and IIS are told to refuse it, and uploads/
+     * gets an index.php so its listing doesn't give the name away. Each plugin or theme gets its
+     * own folder, marked with an owner file; a folder without that mark is never used. Two
+     * processes that create one at once both settle on the first marked folder.
      */
-    private static function wordPressDataRoot(string $content): string
+    private static function wordPressDataRoot(string $content, string $root): string
     {
         $uploads = $content . '/uploads';
-        $existing = glob($uploads . '/aiwaf-*', GLOB_ONLYDIR) ?: [];
-        if ($existing === []) {
-            $dir = $uploads . '/aiwaf-' . bin2hex(random_bytes(12));
-            if (!@mkdir($dir, 0777, true) && !is_dir($dir)) {
-                error_log('[AIWAF] Cannot create a data folder in ' . $uploads . '; set AIWAF_RESOURCE_DIR and AIWAF_DATA_DIR to a writable folder outside the web root.');
-                return $uploads . '/aiwaf';
+        $owner = hash('sha256', self::ownerName($content, $root));
+        $find = static function () use ($uploads, $owner): ?string {
+            $mine = [];
+            foreach (glob($uploads . '/aiwaf-*', GLOB_ONLYDIR) ?: [] as $dir) {
+                if (@file_get_contents($dir . '/' . self::OWNER_FILE) === $owner) {
+                    $mine[] = $dir;
+                }
             }
-            @file_put_contents($dir . '/.htaccess', "Require all denied\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
-            @file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
-            $existing = glob($uploads . '/aiwaf-*', GLOB_ONLYDIR) ?: [$dir];
+            sort($mine);
+            return $mine[0] ?? null;
+        };
+        $found = $find();
+        if ($found !== null) {
+            return $found;
         }
-        sort($existing);
-        return $existing[0];
+        $dir = $uploads . '/aiwaf-' . bin2hex(random_bytes(12));
+        if (!@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            error_log('[AIWAF] Cannot create a data folder in ' . $uploads . '; set AIWAF_RESOURCE_DIR and AIWAF_DATA_DIR to a writable folder outside the web root.');
+            return $uploads . '/aiwaf';
+        }
+        if (!is_file($uploads . '/index.php')) {
+            @file_put_contents($uploads . '/index.php', "<?php\n// Silence is golden.\n");
+        }
+        @file_put_contents($dir . '/.htaccess', "Require all denied\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+        @file_put_contents($dir . '/web.config', "<?xml version=\"1.0\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n");
+        @file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
+        // Last, so a half-made folder is never picked.
+        @file_put_contents($dir . '/' . self::OWNER_FILE, $owner);
+        return $find() ?? $dir;
+    }
+
+    private const OWNER_FILE = '.aiwaf-owner';
+
+    /**
+     * Which install a data folder belongs to, by its path inside the site, so the folder is still
+     * found after the site moves to another folder or server: inside wp-content (plugins/shop),
+     * else inside the WordPress folder (ABSPATH, or the folder holding wp-content), with "." for
+     * Composer at the site root. A folder outside the site (a symlinked plugin, say) falls back to
+     * its full path.
+     */
+    private static function ownerName(string $content, string $root): string
+    {
+        $bases = [[$content, '']];
+        if (defined('ABSPATH')) {
+            $bases[] = [(string) constant('ABSPATH'), 'site:'];
+        }
+        $bases[] = [dirname($content), 'site:'];
+        $roots = array_unique([realpath($root) ?: $root, $root]);
+        foreach ($bases as [$base, $label]) {
+            foreach (array_unique([$base, realpath($base) ?: $base]) as $baseCandidate) {
+                $prefix = rtrim(str_replace('\\', '/', $baseCandidate), '/') . '/';
+                foreach ($roots as $candidate) {
+                    $candidate = rtrim(str_replace('\\', '/', $candidate), '/');
+                    if ($candidate . '/' === $prefix) {
+                        return $label . '.';
+                    }
+                    if (strpos($candidate, $prefix) === 0) {
+                        return $label . substr($candidate, strlen($prefix));
+                    }
+                }
+            }
+        }
+        return realpath($root) ?: $root;
     }
 
     public static function resource(string $name): string

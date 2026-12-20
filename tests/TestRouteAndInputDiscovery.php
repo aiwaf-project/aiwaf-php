@@ -10,7 +10,12 @@ use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Routing\Route;
 use Symfony\Component\Routing\RouteCollection;
 
-final class TestPhaseThreeParity extends TestCase
+require_once __DIR__ . '/../vendor/autoload.php';
+
+/**
+ * Route and input discovery: audited sinks, declared inputs, and the routes `init` finds in Symfony, Laravel, WordPress and plain PHP.
+ */
+final class TestRouteAndInputDiscovery extends TestCase
 {
     private string $dir;
 

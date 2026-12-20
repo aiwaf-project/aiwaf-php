@@ -51,6 +51,7 @@ class TestTrainingCore extends TestCase
     public function testExtractRustFeaturesParallelReturnsNullOnNullChunk(): void
     {
         $records = [['id' => 1], ['id' => 2], ['id' => 3], ['id' => 4]];
+        $before = glob(sys_get_temp_dir() . '/aiwaf_chunk_*') ?: [];
 
         $result = Training::extractRustFeaturesParallel(
             $records,
@@ -58,14 +59,18 @@ class TestTrainingCore extends TestCase
             2,
             2,
             function (array $chunk): ?array {
-                if (($chunk[0]['id'] ?? 0) === 3) {
+                if (($chunk[0]['id'] ?? 0) === 1) {
                     return null;
                 }
+                // The other worker is still running when the failed one is read.
+                usleep(200000);
                 return $chunk;
             }
         );
 
         $this->assertNull($result);
+        // Workers still running when one fails are waited for, and their files removed.
+        $this->assertSame($before, glob(sys_get_temp_dir() . '/aiwaf_chunk_*') ?: []);
     }
 
     public function testIsScanningPath(): void

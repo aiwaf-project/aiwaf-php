@@ -54,11 +54,25 @@
 - **PSR-15 middleware:** added `AIWAF\Frameworks\Psr15\AiwafMiddleware` (implements
   `Psr\Http\Server\MiddlewareInterface` when `psr/http-server-middleware` is installed) and
   `BlockResponses::setInterceptor()` so denials become PSR-7 JSON responses without calling
-  `exit()`, including raw body inspection for JSON/XML/form payloads.
+  `exit()`, including raw body inspection for JSON/XML/form payloads. It reads only as much of
+  the body as the size and inspection limits need, and leaves the body whole for the app: a
+  seekable body is rewound, and a non-seekable one is handed on as the bytes read followed by the
+  rest of the original stream, so a large streamed body is never held in memory. A body that
+  can't be read synchronously (such as ReactPHP's streaming bodies) is passed on uninspected and
+  logged once.
+  Uploaded files are checked by name and first bytes, as under PHP-FPM, so a large upload isn't
+  refused as an oversized body. A request without `REMOTE_ADDR` in its server params is logged
+  and not treated as 127.0.0.1, which is exempt by default; its forwarding headers are ignored,
+  and AIWAF treats the client as unknown, as it does any peer that isn't an IP address (a Unix
+  socket path, for example): the content checks still run, but nothing is added to
+  the blocklist and per-address limits are skipped, so one client can't get every such request
+  refused. The request's globals are restored, and temporary upload copies removed, even when a
+  route or auth resolver throws.
 - **Scheduled retraining:** added opt-in `aiwaf:train` scheduling to Laravel's
   `AiwafServiceProvider` (`aiwaf.training.schedule_enabled` / `AIWAF_TRAIN_SCHEDULE_ENABLED`,
   `aiwaf.training.schedule_cron` / `AIWAF_TRAIN_SCHEDULE_CRON`) and Symfony Scheduler support
-  (`TrainMessage`, `TrainMessageHandler`, `TrainScheduleProvider`).
+  (`TrainMessage`, `TrainMessageHandler` with `#[AsMessageHandler]`, and `TrainScheduleProvider`,
+  the `aiwaf` schedule via `#[AsSchedule]`).
 - **Shared fixture & RCE sync check:** added `tests/fixtures/manifest.json` (pinned to monorepo
   commit `b8ac116`), `tools/check_fixtures.php` (also checks `RcePolicy.php` rule IDs against
   `rce.rs` with `--monorepo=...`), and a CI step in `.github/workflows/ci.yml`.
@@ -84,7 +98,10 @@
   `AIWAF_METHOD_POLICY_ENABLED`, `AIWAF_DISABLE_MIDDLEWARES`, `AIWAF_CONFIG_FILE`,
   `AIWAF_FORCE_AI`, and `AIWAF_ALLOW_CUSTOM_MODEL_PATH`, and added the `monorepo-drift` job to
   `.github/workflows/verification.yml` to run `tools/check_fixtures.php --monorepo=.monorepo`
-  weekly and on fixture/RCE changes.
+  weekly and on fixture/RCE changes. Method validation is turned off only by
+  `AIWAF_METHOD_POLICY_ENABLED=false`, by naming `method_validation` in
+  `AIWAF_DISABLE_MIDDLEWARES`, or by `#[AiwafExcept('method_validation')]`; an `AIWAF_MIDDLEWARES`
+  or `#[AiwafOnly]` list that doesn't name it leaves it on, as before.
 
 ## 1.3.0 — 2026-12-18
 
@@ -186,11 +203,14 @@ default). Older model files still load and score until then.
   `AIWAF_STORAGE_FILE_PATH`, `AIWAF_STORAGE_DB_PATH` and `AIWAF_RATE_LIMIT_DB_PATH`. With default
   settings, Symfony and plain PHP apps under PHP-FPM wrote the access log to `public/aiwaf_logs`.
   Delete any AIWAF files under `public/`, such as `public/aiwaf_logs`.
-- **WordPress plugins that bundle AIWAF keep its files above the WordPress folder.** The app root
-  was the plugin folder, which the web server serves, so the default `aiwaf_data/` (blocklist,
-  model, logs) could be downloaded. AIWAF now uses `aiwaf_data/` in the folder above WordPress; it
-  must be writable by PHP. Move existing files there, or set `AIWAF_RESOURCE_DIR` and
-  `AIWAF_DATA_DIR` to absolute paths outside the web root.
+- **WordPress plugins that bundle AIWAF keep its files out of the plugin folder.** The app root
+  was the plugin folder, which the web server serves and every update replaces, so the default
+  `aiwaf_data/` (blocklist, model, logs) could be downloaded and was lost on updates. AIWAF now
+  uses `wp-content/uploads/aiwaf-<random>/`, one per plugin or theme (marked by its path inside
+  the site, so it is found again after the site moves), with Apache and IIS deny
+  files and an `index.php` in `uploads/`; on nginx add a deny rule (see the README). `aiwaf init`
+  writes the route policy there too, without loading WordPress. Move existing files there, or set
+  `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside the web root.
 - **Hosts that disable `getenv()` keep working.** AIWAF now reads settings from `$_ENV` and
   `$_SERVER` there, and loading it no longer calls `getenv()` when it is disabled.
 - **An empty number, switch or JSON setting counts as unset.** `AIWAF_RATE_MAX_REQUESTS=` used to

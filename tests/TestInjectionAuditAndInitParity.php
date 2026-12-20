@@ -179,6 +179,7 @@ PHP);
             $this->assertCount(1, $scores);
         } finally {
             @unlink($modelFile);
+            @unlink($modelFile . '.lock');
         }
     }
 

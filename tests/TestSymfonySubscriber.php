@@ -1,0 +1,97 @@
+<?php
+
+declare(strict_types=1);
+
+use AIWAF\AIWAF;
+use AIWAF\Core\RequestHistory;
+use AIWAF\Core\StorageBackend;
+use AIWAF\Frameworks\Symfony\AiwafSubscriber;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\HttpFoundation\Request as SymfonyRequest;
+use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
+use Symfony\Component\HttpKernel\Event\RequestEvent;
+use Symfony\Component\HttpKernel\Event\ResponseEvent;
+use Symfony\Component\HttpKernel\HttpKernelInterface;
+
+require_once __DIR__ . '/../vendor/autoload.php';
+
+#[\AIWAF\Attributes\AiwafExempt('subscriber test')]
+final class ExemptPingController
+{
+    public function ping(): string
+    {
+        return 'pong';
+    }
+}
+
+/**
+ * The Symfony request and response listeners.
+ */
+final class TestSymfonySubscriber extends TestCase
+{
+    private string $tmpDir;
+
+    protected function setUp(): void
+    {
+        $this->tmpDir = sys_get_temp_dir() . '/aiwaf_test_' . bin2hex(random_bytes(4));
+        mkdir($this->tmpDir, 0777, true);
+    }
+
+    protected function tearDown(): void
+    {
+        // Subfolders too: several tests build app, plugin and public folders here.
+        if (is_dir($this->tmpDir)) {
+            $items = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($this->tmpDir, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST
+            );
+            foreach ($items as $item) {
+                $item->isDir() && !$item->isLink() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+            }
+            @rmdir($this->tmpDir);
+        }
+        StorageBackend::setActiveConfig(null);
+        StorageBackend::resetMemory();
+        RequestHistory::setStoragePath(null);
+        RequestHistory::reset();
+        AIWAF::resetRequestState();
+        $_SERVER = array_diff_key($_SERVER, ['HTTP_X_FORWARDED_FOR' => 1]);
+    }
+
+    public function testSymfonyRequestListenerRunsAfterRoutingAndTheFirewall(): void
+    {
+        $events = AiwafSubscriber::getSubscribedEvents();
+        $priority = $events['kernel.request'][1];
+        $this->assertLessThan(8, $priority, 'Must run after the firewall (8)');
+        $this->assertLessThan(32, $priority, 'Must run after RouterListener (32)');
+    }
+
+    public function testSymfonyRecordsResponsesUnderTheIpProtectChecked(): void
+    {
+        putenv('AIWAF_STORAGE_BACKEND=memory');
+        $server = [
+            'REMOTE_ADDR' => '10.0.0.2',
+            'HTTP_X_FORWARDED_FOR' => '198.51.100.5',
+            'REQUEST_METHOD' => 'GET',
+            'REQUEST_URI' => '/health-controller',
+        ];
+        $_SERVER = array_merge($_SERVER, $server);
+        RequestHistory::setStoragePath($this->tmpDir . '/history.json');
+
+        $kernel = $this->createMock(HttpKernelInterface::class);
+        $request = SymfonyRequest::create('/health-controller', 'GET', [], [], [], $server);
+        $request->attributes->set('_controller', ExemptPingController::class . '::ping');
+        $subscriber = new AiwafSubscriber();
+        try {
+            $subscriber->onKernelRequest(new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST));
+            $subscriber->onKernelResponse(new ResponseEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST,
+                new SymfonyResponse('pong', 404)));
+        } finally {
+            putenv('AIWAF_STORAGE_BACKEND');
+        }
+
+        $now = microtime(true);
+        $this->assertCount(1, RequestHistory::get('198.51.100.5', $now, 60.0), 'Recorded under the client AIWAF resolved');
+        $this->assertCount(0, RequestHistory::get('10.0.0.2', $now, 60.0), 'Not under the proxy Symfony sees');
+    }
+}

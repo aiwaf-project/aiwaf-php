@@ -229,6 +229,7 @@ class TestIsolationForestAlgorithm extends TestCase
             }
         } finally {
             @unlink($path);
+            @unlink($path . '.lock');
         }
     }
 

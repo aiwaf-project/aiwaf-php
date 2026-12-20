@@ -78,7 +78,7 @@ The manifest also gives each route a suggested rate limit. These only tighten th
 
 Runtime artifacts are stored in `aiwaf_data/` at your project root when installed via Composer (outside read-only `vendor/` deployments), or `resources/` inside a source checkout. Move them with `AIWAF_RESOURCE_DIR`. `AIWAF_DATA_DIR` is a separate setting: it holds the CSV policy files (`csv` storage backend, path exemptions), not these runtime artifacts. Keep runtime artifacts out of version control.
 
-Relative file and folder settings (`AIWAF_RESOURCE_DIR`, `AIWAF_DATA_DIR`, `AIWAF_FEATURE_LOG`, `AIWAF_ACCESS_LOG`, `AIWAF_REQUEST_HISTORY_FILE`, `AIWAF_MODEL_PATH`, `AIWAF_LOGGING_MIDDLEWARE_DIR`, `AIWAF_STORAGE_FILE_PATH`, `AIWAF_STORAGE_DB_PATH`, `AIWAF_RATE_LIMIT_DB_PATH`) are resolved against the app's root, not the folder PHP runs in: the Laravel base path, else the folder holding `vendor/`. Under PHP-FPM the current folder is usually `public/`, where these files could be downloaded. When a WordPress plugin bundles AIWAF, the root is the folder above WordPress, since the plugin folder is served; if WordPress itself sits deeper in the web root, set `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside it.
+Relative file and folder settings (`AIWAF_RESOURCE_DIR`, `AIWAF_DATA_DIR`, `AIWAF_FEATURE_LOG`, `AIWAF_ACCESS_LOG`, `AIWAF_REQUEST_HISTORY_FILE`, `AIWAF_MODEL_PATH`, `AIWAF_LOGGING_MIDDLEWARE_DIR`, `AIWAF_STORAGE_FILE_PATH`, `AIWAF_STORAGE_DB_PATH`, `AIWAF_RATE_LIMIT_DB_PATH`) are resolved against the app's root, not the folder PHP runs in: the Laravel base path, else the folder holding `vendor/`. Under PHP-FPM the current folder is usually `public/`, where these files could be downloaded. When a WordPress plugin or theme bundles AIWAF, its folder is served and replaced by updates, so the root is a private folder under `wp-content/uploads/` instead (see WordPress below).
 
 ## Profiles
 
@@ -289,7 +289,7 @@ Enable `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`:
 
 ### WordPress
 
-Hook AIWAF into WordPress `init` (respecting `is_user_logged_in()`, `aiwaf_route_options`, and `aiwaf_is_exempt_request` filters) and `shutdown`. When a plugin bundles AIWAF in its own `vendor/`, AIWAF keeps its files in `aiwaf_data/` above the WordPress folder, not in the plugin folder, which is served; that folder must be writable by PHP, or set `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside the web root:
+Hook AIWAF into WordPress `init` (respecting `is_user_logged_in()`, `aiwaf_route_options`, and `aiwaf_is_exempt_request` filters) and `shutdown`. When a plugin or theme bundles AIWAF in its own `vendor/`, AIWAF keeps its files (blocklist, model, logs, route policy) in `wp-content/uploads/aiwaf-<random>/`, one folder per plugin, theme or site-root install (found again after the site moves to another folder or server), not in the plugin folder, which is served and replaced by every update. The folder's name can't be guessed, Apache and IIS are told to refuse it, and `uploads/` gets an `index.php` so a listing doesn't show it. On nginx, also deny it: `location ~ /wp-content/uploads/aiwaf- { deny all; }`. Better still, set `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside the web root:
 
 ```php
 use AIWAF\Frameworks\WordPress\AiwafWordPressAdapter;

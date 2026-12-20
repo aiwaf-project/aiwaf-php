@@ -3,20 +3,16 @@
 declare(strict_types=1);
 
 use AIWAF\Config;
-use AIWAF\Core\HeaderValidation;
-use AIWAF\Core\KeywordPolicy;
-use AIWAF\Core\ProbePathPolicy;
-use AIWAF\Core\RegexFailure;
 use AIWAF\Core\RuntimeConfig;
-use AIWAF\Core\SqlTokenizer;
 use AIWAF\Core\Telemetry;
-use AIWAF\Core\RedisConnection;
-use AIWAF\Core\WebSocketGuard;
 use PHPUnit\Framework\TestCase;
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
-final class TestPhaseFourParity extends TestCase
+/**
+ * Setting names: aliases shared with the other runtimes, conflict warnings, and the config-file, disabled-check and method-policy settings.
+ */
+final class TestSettingAliases extends TestCase
 {
     public function testPythonAliasesAndConflictWarning(): void
     {
@@ -51,53 +47,6 @@ final class TestPhaseFourParity extends TestCase
             foreach ($previous as $name => $value) {
                 putenv($value === false ? $name : $name . '=' . $value);
             }
-        }
-    }
-
-    public function testPcreFailureIsNotTreatedAsNoMatch(): void
-    {
-        $previous = ini_get('pcre.backtrack_limit');
-        ini_set('pcre.backtrack_limit', '1');
-        try {
-            $this->expectException(RegexFailure::class);
-            SqlTokenizer::classify(str_repeat('a', 100) . '!');
-        } finally {
-            ini_set('pcre.backtrack_limit', (string) $previous);
-        }
-    }
-
-    public function testInvalidRedisUrlIsRejected(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        RedisConnection::connect(new RuntimeConfig([
-            'rate_limiting' => ['redis_url' => 'http://localhost:6379'],
-        ], null, false));
-    }
-
-    public function testRateBackendFailureCanFailOpen(): void
-    {
-        $driver = new ReflectionProperty(\AIWAF\RateLimiter::class, 'driver');
-        $driver->setAccessible(true);
-        $oldDriver = $driver->getValue();
-        $driver->setValue(null);
-        $configured = new ReflectionProperty(\AIWAF\AIWAF::class, 'rateLimiterConfigured');
-        $configured->setAccessible(true);
-        $oldConfigured = $configured->getValue();
-        $configured->setValue(false);
-        $config = new RuntimeConfig([
-            'rate_limiting' => ['backend' => 'redis', 'redis_url' => 'http://localhost:6379', 'failure_mode' => 'open'],
-        ], null, false);
-        $configure = new ReflectionMethod(\AIWAF\AIWAF::class, 'configureRateLimiter');
-        $configure->setAccessible(true);
-        try {
-            $configure->invoke(null, $config);
-            $unavailable = new ReflectionProperty(\AIWAF\AIWAF::class, 'rateLimiterUnavailable');
-            $unavailable->setAccessible(true);
-            self::assertTrue($unavailable->getValue());
-            self::assertFalse(\AIWAF\RateLimiter::hasDriver());
-        } finally {
-            $driver->setValue($oldDriver);
-            $configured->setValue($oldConfigured);
         }
     }
 
@@ -189,85 +138,10 @@ final class TestPhaseFourParity extends TestCase
         }
     }
 
-    public function testHeaderValidationNormalizesHttpHeaderNames(): void
-    {
-        $server = [
-            'REQUEST_METHOD' => 'GET',
-            'HTTP_USER_AGENT' => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-            'HTTP_ACCEPT' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'HTTP_ACCEPT_LANGUAGE' => 'en-US,en;q=0.9',
-            'HTTP_ACCEPT_ENCODING' => 'gzip, deflate, br',
-            'HTTP_CONNECTION' => 'keep-alive',
-        ];
-        self::assertNull(HeaderValidation::validate($server, ['User-Agent', 'Accept'], 3, 'GET'));
-        $issue = HeaderValidation::validate($server, ['User-Agent', 'X-Required-Token'], 3, 'GET');
-        self::assertSame('Missing required headers: x-required-token', $issue);
-    }
-
-    public function testWebSocketGuardCatchesRegexFailure(): void
-    {
-        $logs = [];
-        $logger = static function (string $line) use (&$logs): void {
-            $logs[] = $line;
-        };
-        $blockGuard = new WebSocketGuard('block', 65536, 'balanced', [], 0, null, 0, 10.0, null, $logger);
-        $monitorGuard = new WebSocketGuard('monitor', 65536, 'monitor', [], 0, null, 0, 10.0, null, $logger);
-        $previous = ini_get('pcre.backtrack_limit');
-        ini_set('pcre.backtrack_limit', '1');
-        try {
-            $payload = str_repeat('a', 100) . '!';
-            $blocked = $blockGuard->checkMessage('conn-1', '/ws', $payload);
-            self::assertSame(['allowed' => false, 'close_code' => 1011, 'rule' => 'regex_failure'], $blocked);
-
-            $allowed = $monitorGuard->checkMessage('conn-2', '/ws', $payload);
-            self::assertSame(['allowed' => true, 'close_code' => null, 'rule' => 'regex_failure'], $allowed);
-            self::assertCount(2, $logs);
-            self::assertStringContainsString('"rule":"regex_failure"', $logs[0]);
-            self::assertStringContainsString('"mode":"monitor"', $logs[1]);
-        } finally {
-            ini_set('pcre.backtrack_limit', (string) $previous);
-        }
-    }
-
-    public function testHeaderKeywordAndProbeChecksFailClosedOnRegexFailure(): void
-    {
-        $previous = ini_get('pcre.backtrack_limit');
-        ini_set('pcre.backtrack_limit', '1');
-        try {
-            $server = [
-                'REQUEST_METHOD' => 'GET',
-                'HTTP_USER_AGENT' => str_repeat('a', 200) . '!',
-                'HTTP_ACCEPT' => 'text/html',
-            ];
-            $options = ['custom_suspicious_patterns' => ['/(a+)+$/']];
-            try {
-                HeaderValidation::validate($server, ['HTTP_USER_AGENT', 'HTTP_ACCEPT'], 0, 'GET', $options);
-                self::fail('Expected RegexFailure from HeaderValidation::validate');
-            } catch (RegexFailure $e) {
-                self::assertStringContainsString('PCRE inspection failed', $e->getMessage());
-            }
-
-            try {
-                KeywordPolicy::evaluate(['path' => '/' . str_repeat('a', 200) . '.php', 'path_exists' => false]);
-                self::fail('Expected RegexFailure from KeywordPolicy::evaluate');
-            } catch (RegexFailure $e) {
-                self::assertStringContainsString('PCRE inspection failed', $e->getMessage());
-            }
-
-            try {
-                ProbePathPolicy::isProbe('/' . str_repeat('a', 200) . '.php', false);
-                self::fail('Expected RegexFailure from ProbePathPolicy::isProbe');
-            } catch (RegexFailure $e) {
-                self::assertStringContainsString('PCRE inspection failed', $e->getMessage());
-            }
-        } finally {
-            ini_set('pcre.backtrack_limit', (string) $previous);
-        }
-    }
-
     public function testConfigFileAndDisableMiddlewaresAndMethodPolicySettings(): void
     {
-        $tmpFile = tempnam(sys_get_temp_dir(), 'aiwaf_cfg_') . '.json';
+        $tmpBase = (string) tempnam(sys_get_temp_dir(), 'aiwaf_cfg_');
+        $tmpFile = $tmpBase . '.json';
         file_put_contents($tmpFile, json_encode([
             'rate_limiting' => ['max_requests' => 42],
             'method_validation' => ['enabled' => false],
@@ -294,6 +168,7 @@ final class TestPhaseFourParity extends TestCase
             self::assertTrue($shouldApply->invoke(null, '/home', 'rate_limiting', $cfg));
         } finally {
             @unlink($tmpFile);
+            @unlink($tmpBase);
             putenv($prevFile === false ? 'AIWAF_CONFIG_FILE' : 'AIWAF_CONFIG_FILE=' . $prevFile);
             putenv($prevRate === false ? 'AIWAF_RATE_MAX' : 'AIWAF_RATE_MAX=' . $prevRate);
         }

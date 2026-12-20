@@ -34,7 +34,7 @@ trait TrainScheduleProviderTrait
     /**
      * @return \Symfony\Component\Scheduler\Schedule
      */
-    public function getSchedule()
+    private function buildSchedule()
     {
         if (!class_exists(\Symfony\Component\Scheduler\Schedule::class)
             || !class_exists(\Symfony\Component\Scheduler\RecurringMessage::class)) {
@@ -55,13 +55,27 @@ trait TrainScheduleProviderTrait
 }
 
 if (interface_exists(\Symfony\Component\Scheduler\ScheduleProviderInterface::class)) {
+    /** Found by Symfony as the "aiwaf" schedule once registered as a service. */
+    #[\Symfony\Component\Scheduler\Attribute\AsSchedule('aiwaf')]
     final class TrainScheduleProvider implements \Symfony\Component\Scheduler\ScheduleProviderInterface
     {
         use TrainScheduleProviderTrait;
+
+        // Declared here, with the interface's return type: PHP refuses the class otherwise.
+        public function getSchedule(): \Symfony\Component\Scheduler\Schedule
+        {
+            return $this->buildSchedule();
+        }
     }
 } else {
     final class TrainScheduleProvider
     {
         use TrainScheduleProviderTrait;
+
+        /** @return \Symfony\Component\Scheduler\Schedule */
+        public function getSchedule()
+        {
+            return $this->buildSchedule();
+        }
     }
 }

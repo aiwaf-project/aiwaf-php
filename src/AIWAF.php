@@ -114,6 +114,19 @@ class AIWAF
         }
         self::$monitorMode = $profile === 'monitor';
         $ip = Utils::getClientIp();
+        // No client address could be found (0.0.0.0, or not an IP): every such request would share it, so one
+        // block would refuse them all and one client could rate-limit the rest. The content checks
+        // still run; the blocklist and per-address state (rate limits, history, UUID scores, form
+        // timing) are skipped.
+        // A peer that isn't an IP address (a Unix socket path, say) is shared the same way.
+        $clientKnown = filter_var($ip, FILTER_VALIDATE_IP) !== false && $ip !== '0.0.0.0' && $ip !== '::';
+        if (!$clientKnown) {
+            static $unknownWarned = false;
+            if (!$unknownWarned) {
+                $unknownWarned = true;
+                Utils::log('AIWAF: the client address is unknown (no REMOTE_ADDR, or not an IP address), so address-based checks (blocklist, rate limits) are skipped.');
+            }
+        }
         $path = Utils::getRequestPath();
         $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
         // The route a framework adapter matched (Laravel's middleware), and the method it routed
@@ -133,6 +146,7 @@ class AIWAF
         self::$requestContext = [
             'start_time' => $startTime,
             'ip' => $ip,
+            'client_known' => $clientKnown,
             'path' => $path,
             'method' => $method,
             'uuid' => $uuidCandidate,
@@ -342,8 +356,12 @@ class AIWAF
             }
         }
 
-        $methodPolicyEnabled = (bool) $runtimeConfig->get('method_validation.enabled', true);
-        if (!$ipExempt && !$pathExempt && $methodPolicyEnabled && $shouldRun('method_validation')) {
+        // Only turned off by name: AIWAF_MIDDLEWARES and #[AiwafOnly] lists written before this
+        // check could be listed don't name it, and must not drop it.
+        $methodPolicyEnabled = (bool) $runtimeConfig->get('method_validation.enabled', true)
+            && !in_array('method_validation', $exceptMiddlewares, true)
+            && !self::isDisabledMiddleware('method_validation', $runtimeConfig);
+        if (!$ipExempt && !$pathExempt && $methodPolicyEnabled) {
             $allowedMethods = array_map('strtoupper', (array) $runtimeConfig->get('method_validation.allowed_methods', []));
             if ($allowedMethods !== [] && !in_array($routedMethod, $allowedMethods, true)) {
                 self::deny($ip, 'Method not allowed', 405, false, $runtimeConfig, 'method_validation');
@@ -412,7 +430,7 @@ class AIWAF
             if (\AIWAF\Core\ProbePathPolicy::isProbe($path, $pathKnown)) {
                 self::deny($ip, 'Probe path', 403, true, $runtimeConfig);
             }
-            if (IPBlocker::isBlocked($ip)) {
+            if ($clientKnown && IPBlocker::isBlocked($ip)) {
                 Utils::log("Blocked IP tried to access: $ip");
                 self::deny($ip, 'IP already blocklisted', 403, false, $runtimeConfig, 'blocklist');
             }
@@ -444,7 +462,7 @@ class AIWAF
         $disableAi = filter_var(\AIWAF\Core\Env::get('AIWAF_DISABLE_AI'), FILTER_VALIDATE_BOOLEAN);
         $anomalyThreshold = self::anomalyThreshold($runtimeConfig);
         $modelAvailable = false;
-        if (!$ipExempt && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi
+        if (!$ipExempt && $clientKnown && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi
             && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
             try {
                 $modelAvailable = \AIWAF\Core\ModelStorage::exists($runtimeConfig);
@@ -490,7 +508,7 @@ class AIWAF
             }
         }
 
-        if (!$ipExempt && $rateLimitingEnabled && $shouldRun('rate_limit')) {
+        if (!$ipExempt && $clientKnown && $rateLimitingEnabled && $shouldRun('rate_limit')) {
             self::configureRateLimiter($runtimeConfig);
             $maxRequests = (int) $runtimeConfig->get('rate_limiting.max_requests', Config::$rateLimitPerMinute);
             $windowSeconds = (int) $runtimeConfig->get('rate_limiting.window_seconds', 60);
@@ -568,7 +586,7 @@ class AIWAF
             }
         }
 
-        if (!$ipExempt && $uuidTamperEnabled && $shouldRun('uuid_tamper')) {
+        if (!$ipExempt && $clientKnown && $uuidTamperEnabled && $shouldRun('uuid_tamper')) {
             $uuidVal = $_GET['uuid'] ?? null;
             if (\AIWAF\Core\UuidTamper::isMalformedUuid($uuidVal)) {
                 $uuidDecision = \AIWAF\Core\UuidTamper::recordUuidSignal($ip, 'malformed', null, [
@@ -591,7 +609,7 @@ class AIWAF
         if (!$ipExempt && (!$skipHoneypotAuthenticated || (!$authenticated && !$authenticatedSession)) && $honeypotEnabled
             && $shouldRun('honeypot')) {
             $timingAction = null;
-            try {
+            if ($clientKnown) try {
                 $honeypotCache = self::resolveHoneypotCache($runtimeConfig);
                 $timing = new \AIWAF\Core\FormTiming(
                     (string) $runtimeConfig->get('honeypot.state_dir', \AIWAF\Core\Paths::resource('honeypot_timing')),
@@ -648,7 +666,7 @@ class AIWAF
         \AIWAF\Core\RequestHistory::record($reqIp, $reqPath, $statusCode, $elapsed, $now, $recentWindow, $runtimeConfig);
 
         $uuidEnabled = (bool) $runtimeConfig->get('uuid_tamper.enabled', true);
-        if (!$exempt && $uuidEnabled && !self::isIpExempt($reqIp, $runtimeConfig) && self::shouldApplyMiddlewareForPath($reqPath, 'uuid_tamper', $runtimeConfig)) {
+        if (!$exempt && $uuidEnabled && ($ctx['client_known'] ?? true) && !self::isIpExempt($reqIp, $runtimeConfig) && self::shouldApplyMiddlewareForPath($reqPath, 'uuid_tamper', $runtimeConfig)) {
             $candidate = $uuidVal ?? ($ctx['uuid'] ?? self::extractUuidCandidate($reqPath, $_GET));
             if (is_string($candidate) && $candidate !== '' && \AIWAF\Core\UuidTamper::isValidUuid($candidate)) {
                 $uuidConfig = [
@@ -989,7 +1007,8 @@ class AIWAF
         \AIWAF\Core\Telemetry::countRuntimeRule($rule ?? $reason);
         // AIWAF_ENABLE_IP_BLOCKING=false still refuses the request but adds nothing to the blocklist,
         // as in the Python package.
-        if ($blocklist && ($runtimeConfig === null || (bool) $runtimeConfig->get('blacklist.ip_blocking_enabled', true))) {
+        if ($blocklist && (self::$requestContext['client_known'] ?? true)
+            && ($runtimeConfig === null || (bool) $runtimeConfig->get('blacklist.ip_blocking_enabled', true))) {
             $useReputation = $runtimeConfig ? (bool) $runtimeConfig->get('blacklist.reputation_enabled', true) : true;
             $permanentThreshold = $runtimeConfig ? (int) $runtimeConfig->get('blacklist.permanent_block_threshold', 5) : 5;
             $extendedInfo = [
@@ -1190,16 +1209,18 @@ class AIWAF
         return $keywordHits >= self::RUNTIME_MIN_KW_HITS_FOR_AI_BLOCK;
     }
 
+    /** Named in AIWAF_DISABLE_MIDDLEWARES (disabled_middlewares). */
+    private static function isDisabledMiddleware(string $middlewareName, RuntimeConfig $runtimeConfig): bool
+    {
+        $disabled = array_map(static fn($name): string => strtolower(trim((string) $name)),
+            (array) $runtimeConfig->get('disabled_middlewares', []));
+        return in_array(strtolower(trim($middlewareName)), $disabled, true);
+    }
+
     private static function shouldApplyMiddlewareForPath(string $path, string $middlewareName, RuntimeConfig $runtimeConfig): bool
     {
-        $disabled = (array) $runtimeConfig->get('disabled_middlewares', []);
-        if ($disabled !== []) {
-            $normalizedDisabled = array_map(static function ($name): string {
-                return strtolower(trim((string) $name));
-            }, $disabled);
-            if (in_array(strtolower($middlewareName), $normalizedDisabled, true)) {
-                return false;
-            }
+        if (self::isDisabledMiddleware($middlewareName, $runtimeConfig)) {
+            return false;
         }
         $enabled = (array) $runtimeConfig->get('middlewares', []);
         if ($enabled !== []) {

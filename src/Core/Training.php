@@ -83,18 +83,28 @@ final class Training
         $next = 0;
         $total = count($chunks);
         $resultsByIndex = [];
+        // Giving up early: wait for the workers still running, and remove their result files.
+        $abandon = static function () use (&$active): void {
+            foreach ($active as $pid => $meta) {
+                pcntl_waitpid($pid, $ignored);
+                @unlink($meta['tmp']);
+            }
+            $active = [];
+        };
 
         while ($next < $total || $active !== []) {
             while ($next < $total && count($active) < $maxWorkers) {
                 $idx = $next;
                 $tmp = tempnam(sys_get_temp_dir(), 'aiwaf_chunk_');
                 if ($tmp === false) {
+                    $abandon();
                     return null;
                 }
 
                 $pid = pcntl_fork();
                 if ($pid === -1) {
                     @unlink($tmp);
+                    $abandon();
                     return null;
                 }
 
@@ -128,11 +138,13 @@ final class Training
             $raw = @file_get_contents($meta['tmp']);
             @unlink($meta['tmp']);
             if ($raw === false || $raw === '') {
+                $abandon();
                 return null;
             }
 
             $decoded = json_decode($raw, true);
             if (!is_array($decoded) || !($decoded['ok'] ?? false) || !is_array($decoded['result'])) {
+                $abandon();
                 return null;
             }
 
