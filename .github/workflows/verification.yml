@@ -73,10 +73,13 @@ jobs:
         run: composer global require nikic/php-fuzzer --no-interaction --prefer-dist --no-progress
 
       - name: Fuzz SqlTokenizer
-        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/SqlTokenizerFuzz.php --max-runs="$FUZZ_RUNS"
+        run: |
+          "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/SqlTokenizerFuzz.php --max-runs="$FUZZ_RUNS"
 
       - name: Fuzz RcePolicy
-        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RcePolicyFuzz.php --max-runs="$FUZZ_RUNS"
+        run: |
+          "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RcePolicyFuzz.php --max-runs="$FUZZ_RUNS"
 
       - name: Fuzz RouteRisks::compileRoute
-        run: "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RouteRisksFuzz.php --max-runs="$FUZZ_RUNS"
+        run: |
+          "$(composer global config bin-dir --absolute)/php-fuzzer" fuzz fuzz/RouteRisksFuzz.php --max-runs="$FUZZ_RUNS"
