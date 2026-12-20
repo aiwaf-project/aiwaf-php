@@ -407,16 +407,24 @@ class AIWAF
         $recentHistory = \AIWAF\Core\RequestHistory::get($ip, microtime(true), $recentWindow, $runtimeConfig);
         $featureVector = self::extractRequestFeatures($pathKnown, $ip, $recentHistory);
         $iso = new IsolationForest();
-        $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
         $disableAi = filter_var(\AIWAF\Core\Env::get('AIWAF_DISABLE_AI'), FILTER_VALIDATE_BOOLEAN);
         $anomalyThreshold = self::anomalyThreshold($runtimeConfig);
+        $modelAvailable = false;
+        if (!$ipExempt && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi
+            && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
+            try {
+                $modelAvailable = \AIWAF\Core\ModelStorage::exists($runtimeConfig);
+            } catch (\Throwable $e) {
+                Utils::log('AIWAF anomaly model lookup skipped: ' . $e->getMessage());
+            }
+        }
 
-        if (!$ipExempt && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi && file_exists($modelPath) && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
+        if ($modelAvailable) {
             // A model that can't be loaded or doesn't fit the request's features skips this check;
             // it must not fail the request.
             $anomalous = null;
             try {
-                $iso->loadModel($modelPath);
+                \AIWAF\Core\ModelStorage::load($iso, $runtimeConfig);
                 $anomalous = self::isAnomalous($iso, $featureVector, $anomalyThreshold);
             } catch (\Throwable $e) {
                 // Once per process: the same model keeps failing until it is retrained.
@@ -1461,8 +1469,7 @@ class AIWAF
 
         $forest = new IsolationForest();
         $forest->fit($matrix, self::forestTrainingOptions($runtimeConfig));
-        $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
-        $forest->saveModel($modelPath);
+        \AIWAF\Core\ModelStorage::save($forest, $runtimeConfig);
 
         $anomalyThreshold = self::anomalyThreshold($runtimeConfig);
         $predictions = $anomalyThreshold === null

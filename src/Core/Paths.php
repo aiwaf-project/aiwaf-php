@@ -22,7 +22,8 @@ final class Paths
         if (is_file($vendor . '/autoload.php') && is_dir($vendor . '/composer')) {
             return self::outsideWordPress(dirname($vendor)) . '/aiwaf_data';
         }
-        return $package . '/resources';
+        $safeRoot = self::outsideWordPress($package);
+        return $safeRoot === $package ? $package . '/resources' : $safeRoot . '/aiwaf_data';
     }
 
     /**

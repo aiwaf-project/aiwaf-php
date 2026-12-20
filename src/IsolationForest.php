@@ -116,23 +116,9 @@ class IsolationForest
 
             $tmp = $path . '.' . uniqid('tmp_', true);
             // First, so loadModel() can read it cheaply: it keeps each saved model's cache key unique.
-            $modelId = bin2hex(random_bytes(8));
-            $artifact = [
-                'model_id' => $modelId,
-                'schema_version' => $this->algorithm !== null ? '2.0' : '1.0',
-                'n_trees' => $this->nTrees,
-                'sample_size' => $this->sampleSize,
-                'trained_at' => gmdate('Y-m-d\TH:i:s\Z'),
-                // Readers before 2.0 score these legacy-shaped trees; 2.0 readers use algorithm_state.
-                'trees' => $this->algorithm !== null ? array_map([self::class, 'legacyTree'], $this->trees) : $this->trees,
-            ];
-            if ($this->algorithm !== null) {
-                $artifact['algorithm'] = 'php_isolation_forest';
-                $artifact['algorithm_state'] = $this->algorithm->toState();
-                $artifact['feature_count'] = $this->algorithm->toState()['nFeaturesIn_'];
-            }
-            // Compact: protect() reads this file, so its size is paid on requests that load it.
-            $payload = json_encode($artifact);
+            $artifact = $this->exportArtifact();
+            $modelId = $artifact['model_id'];
+            $payload = json_encode($artifact, JSON_THROW_ON_ERROR);
             if (file_put_contents($tmp, $payload) === false) {
                 @unlink($tmp);
                 throw new \RuntimeException('Unable to write model temp file: ' . $tmp);
@@ -153,6 +139,30 @@ class IsolationForest
         }
     }
 
+    /** The JSON artifact shared by PHP and the Python/Rust runtime. */
+    public function exportArtifact(): array
+    {
+        $artifact = [
+            'model_id' => bin2hex(random_bytes(8)),
+            'schema_version' => $this->algorithm !== null ? '2.0' : '1.0',
+            'n_trees' => $this->nTrees,
+            'sample_size' => $this->sampleSize,
+            'trained_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            // Readers before 2.0 score these legacy-shaped trees; 2.0 readers use algorithm_state.
+            'trees' => $this->algorithm !== null ? array_map([self::class, 'legacyTree'], $this->trees) : $this->trees,
+        ];
+        if ($this->algorithm !== null) {
+            $artifact['algorithm'] = 'php_isolation_forest';
+            $artifact['algorithm_state'] = $this->algorithm->toState();
+            // The same shape returned by aiwaf_rust.IsolationForest.to_json().
+            // Python and the other runtimes read these two keys.
+            $artifact['model_type'] = 'aiwaf_rust.IsolationForest';
+            $artifact['model_state'] = $artifact['algorithm_state'];
+            $artifact['feature_count'] = $this->algorithm->toState()['nFeaturesIn_'];
+        }
+        return $artifact;
+    }
+
     /** A 2.0 tree in the shape earlier readers expect: feature/split nodes, null leaves. */
     private static function legacyTree(?array $tree): ?array
     {
@@ -165,6 +175,26 @@ class IsolationForest
             'left' => self::legacyTree($tree['left'] ?? null),
             'right' => self::legacyTree($tree['right'] ?? null),
         ];
+    }
+
+    /** Load an artifact retrieved from database storage. */
+    public function importArtifact(array $artifact): void
+    {
+        if (array_key_exists('model_state', $artifact)) {
+            if (($artifact['model_type'] ?? null) !== 'aiwaf_rust.IsolationForest'
+                || !is_array($artifact['model_state'])) {
+                throw new \RuntimeException('Unsupported model type or state');
+            }
+            $state = $artifact['model_state'];
+        } elseif (is_array($artifact['algorithm_state'] ?? null)) {
+            $state = $artifact['algorithm_state'];
+        } else {
+            throw new \RuntimeException('Model has no portable state');
+        }
+        $this->algorithm = \AIWAF\Core\IsolationForestAlgorithm::fromState($state);
+        $this->trees = $state['trees'];
+        $this->nTrees = count($this->trees);
+        $this->sampleSize = $state['maxSamples_'];
     }
 
     public function loadModel(string $path): void
@@ -186,7 +216,13 @@ class IsolationForest
             if (!is_array($decoded)) {
                 throw new \RuntimeException('Invalid model JSON in ' . $path);
             }
-            if (isset($decoded['algorithm_state']) && is_array($decoded['algorithm_state'])) {
+            if (array_key_exists('model_state', $decoded)) {
+                if (($decoded['model_type'] ?? null) !== 'aiwaf_rust.IsolationForest'
+                    || !is_array($decoded['model_state'])) {
+                    throw new \RuntimeException('Unsupported model type or state in ' . $path);
+                }
+                $model = ['state' => \AIWAF\Core\IsolationForestAlgorithm::fromState($decoded['model_state'])->toState()];
+            } elseif (isset($decoded['algorithm_state']) && is_array($decoded['algorithm_state'])) {
                 // Validated once here; cached copies are used as they are.
                 $model = ['state' => \AIWAF\Core\IsolationForestAlgorithm::fromState($decoded['algorithm_state'])->toState()];
             } else {

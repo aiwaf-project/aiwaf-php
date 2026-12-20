@@ -61,7 +61,14 @@ final class Telemetry
         $config = $config ?? Config::toRuntimeConfig();
         $manifestPath = (string) $config->get('manifest_path', PathManifest::DEFAULT_MANIFEST_PATH);
         $manifest = PathManifest::loadManifest($manifestPath);
-        $modelPath = Paths::resource('forest_model.json');
+        $modelPath = ModelStorage::path();
+        try {
+            $modelStorage = ModelStorage::mode();
+            $modelExists = ModelStorage::exists($config);
+        } catch (\Throwable $error) {
+            $modelStorage = 'invalid';
+            $modelExists = false;
+        }
 
         return [
             'profile' => $config->get('profile', 'balanced'),
@@ -84,8 +91,9 @@ final class Telemetry
             ],
             'model' => [
                 'path' => $modelPath,
-                'exists' => is_file($modelPath),
-                'size_bytes' => is_file($modelPath) ? filesize($modelPath) : 0,
+                'storage' => $modelStorage,
+                'exists' => $modelExists,
+                'size_bytes' => $modelStorage === 'file' && $modelExists ? filesize($modelPath) : 0,
             ],
             'blocked_ips_count' => count(IPBlocker::getBlockedIps()),
             'dynamic_keywords_count' => count(DynamicKeywordManager::getKeywords()),

@@ -2,6 +2,9 @@
 
 use AIWAF\Core\IsolationForestAlgorithm;
 use AIWAF\Core\LogAnalyzer;
+use AIWAF\Core\ModelStorage;
+use AIWAF\Core\RuntimeConfig;
+use AIWAF\Core\RustStdRng;
 use AIWAF\IsolationForest;
 use PHPUnit\Framework\TestCase;
 
@@ -9,6 +12,99 @@ require_once __DIR__ . '/../vendor/autoload.php';
 
 class TestIsolationForestAlgorithm extends TestCase
 {
+    public function testSeededRustRandomStreamAndShuffle(): void
+    {
+        $rng = new RustStdRng(42);
+        $this->assertSame([572990626, 2261546851, 1068323197, 2330987027],
+            [$rng->next32(), $rng->next32(), $rng->next32(), $rng->next32()]);
+        $this->assertSame([0, 4, 5, 2, 1, 3], (new RustStdRng(42))->shuffle(range(0, 5)));
+    }
+
+    public function testRustGoldenModelScoresAndDecisionsMatch(): void
+    {
+        $fixture = json_decode((string) file_get_contents(__DIR__ . '/fixtures/model_parity_cases.json'), true);
+        $this->assertCount(200, $fixture['rows']);
+        $path = tempnam(sys_get_temp_dir(), 'aiwaf_rust_model_');
+        try {
+            file_put_contents($path, json_encode($fixture['model']));
+            $forest = new IsolationForest();
+            $forest->loadModel($path);
+            foreach ($forest->scoreSamples($fixture['rows']) as $i => $score) {
+                $this->assertEqualsWithDelta($fixture['scores'][$i], -$score, 1e-9);
+            }
+            $this->assertSame($fixture['decisions'], $forest->predictLearned($fixture['rows']));
+            $this->assertTrue(LogAnalyzer::inspectModel($path)['valid']);
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public function testPhpTrainingMatchesRustSeededDecisions(): void
+    {
+        $fixture = json_decode((string) file_get_contents(__DIR__ . '/fixtures/model_parity_cases.json'), true);
+        $training = [];
+        for ($i = 0; $i < 96; $i++) {
+            $training[] = [$i % 17, ($i * 7) % 13, ($i % 9) / 10, $i % 4,
+                ($i * 3) % 11, $i % 6];
+        }
+        $model = IsolationForestAlgorithm::train($training, [
+            'nEstimators' => 32, 'maxSamples' => 32, 'contamination' => 0.1,
+            'maxFeatures' => 1.0, 'randomState' => 42,
+        ]);
+        $expected = $fixture['model']['model_state'];
+        $actual = $model->toState();
+        $this->assertSame($expected['estimatorsFeatures'], $actual['estimatorsFeatures']);
+        foreach ($expected['trees'] as $i => $tree) {
+            $this->assertSame($tree['splitAttr'], $actual['trees'][$i]['splitAttr']);
+            $this->assertEqualsWithDelta($tree['splitValue'], $actual['trees'][$i]['splitValue'], 1e-12);
+        }
+        foreach ($model->scoreSamples($fixture['rows']) as $i => $score) {
+            $this->assertEqualsWithDelta($fixture['scores'][$i], $score, 1e-9);
+        }
+        $this->assertSame($fixture['decisions'], $model->predict($fixture['rows']));
+    }
+
+    public function testPhpModelWritesPythonLayout(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'aiwaf_portable_model_');
+        try {
+            $forest = new IsolationForest(8, 8);
+            $forest->fit($this->rows(3), ['randomState' => 42]);
+            $forest->saveModel($path);
+            $artifact = json_decode((string) file_get_contents($path), true);
+            $this->assertSame('aiwaf_rust.IsolationForest', $artifact['model_type']);
+            $this->assertSame($artifact['algorithm_state'], $artifact['model_state']);
+        } finally {
+            @unlink($path);
+            @unlink($path . '.lock');
+        }
+    }
+
+    public function testDatabaseModelStorageRoundTrips(): void
+    {
+        if (!extension_loaded('pdo_sqlite')) $this->markTestSkipped('pdo_sqlite is required');
+        $previous = getenv('AIWAF_MODEL_STORAGE');
+        $path = sys_get_temp_dir() . '/aiwaf_model_' . bin2hex(random_bytes(5)) . '.sqlite';
+        putenv('AIWAF_MODEL_STORAGE=db');
+        try {
+            $config = new RuntimeConfig(['storage' => ['db_path' => $path]]);
+            $original = new IsolationForest(8, 8);
+            $original->fit($this->rows(4), ['randomState' => 42]);
+            ModelStorage::save($original, $config);
+            $this->assertTrue(ModelStorage::exists($config));
+            $loaded = new IsolationForest();
+            ModelStorage::load($loaded, $config);
+            $probe = [[80, 3, 0.05, 3, 40, 20]];
+            $this->assertEqualsWithDelta($original->scoreSamples($probe)[0],
+                $loaded->scoreSamples($probe)[0], 1e-12);
+            $this->assertSame($original->predictLearned($probe), $loaded->predictLearned($probe));
+        } finally {
+            if ($previous === false) putenv('AIWAF_MODEL_STORAGE');
+            else putenv('AIWAF_MODEL_STORAGE=' . $previous);
+            @unlink($path);
+        }
+    }
+
     private function state(): array
     {
         $leaf = static function (int $depth, int $size): array {

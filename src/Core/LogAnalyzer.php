@@ -194,16 +194,19 @@ final class LogAnalyzer
             ];
         }
 
+        $state = ($decoded['model_type'] ?? null) === 'aiwaf_rust.IsolationForest'
+            && is_array($decoded['model_state'] ?? null) ? $decoded['model_state'] : $decoded;
+
         return [
             'path' => $resolved,
             'exists' => true,
-            'valid' => isset($decoded['trees']) && is_array($decoded['trees']),
+            'valid' => isset($state['trees']) && is_array($state['trees']),
             'size_bytes' => filesize($resolved),
             'schema_version' => $decoded['schema_version'] ?? ($decoded['metadata']['schema_version'] ?? null),
             'aiwaf_version' => $decoded['aiwaf_version'] ?? ($decoded['metadata']['aiwaf_version'] ?? null),
-            'tree_count' => isset($decoded['trees']) && is_array($decoded['trees']) ? count($decoded['trees']) : 0,
-            'sample_size' => $decoded['sampleSize'] ?? ($decoded['sample_size'] ?? null),
-            'feature_count' => $decoded['feature_count'] ?? ($decoded['metadata']['feature_count'] ?? null),
+            'tree_count' => isset($state['trees']) && is_array($state['trees']) ? count($state['trees']) : 0,
+            'sample_size' => $state['maxSamples_'] ?? ($state['sampleSize'] ?? ($decoded['sample_size'] ?? null)),
+            'feature_count' => $decoded['feature_count'] ?? ($state['nFeaturesIn_'] ?? ($decoded['metadata']['feature_count'] ?? null)),
             'trained_at' => $decoded['trained_at'] ?? ($decoded['metadata']['trained_at'] ?? null),
         ];
     }

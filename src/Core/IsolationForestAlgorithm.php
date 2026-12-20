@@ -11,7 +11,7 @@ final class IsolationForestAlgorithm
         $this->state = $state;
     }
 
-    /** Train with aiwaf_core's tree and offset rules; PHP's RNG is seed-stable but differs from Rust StdRng. */
+    /** Train with aiwaf_core's tree, seeded random stream, and offset rules. */
     public static function train(array $rows, array $options = []): self
     {
         if ($rows === [] || !is_array($rows[0]) || $rows[0] === []) {
@@ -39,13 +39,13 @@ final class IsolationForestAlgorithm
         if ($contamination !== 'auto' && (!is_numeric($contamination) || (float) $contamination <= 0
             || (float) $contamination > 0.5)) throw new \InvalidArgumentException('Invalid contamination');
         $seed = $options['randomState'] ?? random_int(0, PHP_INT_MAX);
-        $rng = new \Random\Randomizer(new \Random\Engine\Mt19937((int) $seed));
+        $rng = new RustStdRng((int) $seed);
         $bootstrap = (bool) ($options['bootstrap'] ?? false);
         $maxDepth = (int) ceil(log($sampleSize, 2));
         $trees = [];
         $subsets = [];
         for ($i = 0; $i < $estimators; $i++) {
-            $subset = array_slice($rng->shuffleArray(range(0, $features - 1)), 0, $featureCount);
+            $subset = array_slice($rng->shuffle(range(0, $features - 1)), 0, $featureCount);
             $samples = self::sampleRows($rows, $sampleSize, $bootstrap, $rng);
             $targets = [];
             foreach ($samples as $_) $targets[] = self::randomFloat($rng);
@@ -81,21 +81,21 @@ final class IsolationForestAlgorithm
         throw new \InvalidArgumentException('Invalid sample or feature count');
     }
 
-    private static function randomFloat(\Random\Randomizer $rng): float
+    private static function randomFloat(RustStdRng $rng): float
     {
-        return $rng->getInt(0, PHP_INT_MAX - 1) / PHP_INT_MAX;
+        return $rng->nextFloat();
     }
 
-    private static function sampleRows(array $rows, int $count, bool $bootstrap, \Random\Randomizer $rng): array
+    private static function sampleRows(array $rows, int $count, bool $bootstrap, RustStdRng $rng): array
     {
-        if (!$bootstrap) return array_slice($rng->shuffleArray($rows), 0, $count);
+        if (!$bootstrap) return array_slice($rng->shuffle($rows), 0, $count);
         $sample = [];
-        for ($i = 0; $i < $count; $i++) $sample[] = $rows[$rng->getInt(0, count($rows) - 1)];
+        for ($i = 0; $i < $count; $i++) $sample[] = $rows[$rng->index64(count($rows))];
         return $sample;
     }
 
     private static function buildTree(array $rows, array $targets, array $features, int $depth,
-        int $maxDepth, \Random\Randomizer $rng): array
+        int $maxDepth, RustStdRng $rng): array
     {
         $size = count($rows);
         $tree = ['depth' => $depth, 'maxDepth' => $maxDepth, 'splitAttr' => null,

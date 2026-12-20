@@ -51,7 +51,9 @@ return [
         'enabled' => env('AIWAF_RATE_LIMITING_ENABLED', true),
         // memory keeps counts per PHP process, so it never limits under PHP-FPM; use db, redis or apcu.
         'backend' => env('AIWAF_RATE_LIMIT_BACKEND', 'db'),
-        'db_path' => env('AIWAF_RATE_LIMIT_DB_PATH', storage_path('aiwaf/rate_limit.sqlite')),
+        'db_path' => env('AIWAF_RATE_LIMIT_DB_PATH', function_exists('app')
+            && app() instanceof \Illuminate\Foundation\Application
+            ? storage_path('aiwaf/rate_limit.sqlite') : 'aiwaf_data/rate_limit.sqlite'),
         'max_requests' => env('AIWAF_RATE_MAX_REQUESTS', 60),
         'window_seconds' => env('AIWAF_RATE_WINDOW_SECONDS', 60),
         'flood_threshold' => env('AIWAF_RATE_FLOOD_THRESHOLD', 40),
