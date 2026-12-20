@@ -22,8 +22,12 @@ final class StorageOps
                     continue;
                 }
 
-                self::withFileLock($filePath, 'w', function ($fh) use ($headers): void {
-                    fputcsv($fh, $headers, ',', '"', '\\');
+                // 'c' does not truncate: another process may have created and filled it meanwhile.
+                self::withFileLock($filePath, 'c', function ($fh) use ($headers): void {
+                    $stat = fstat($fh);
+                    if ($stat !== false && $stat['size'] === 0) {
+                        fputcsv($fh, $headers, ',', '"', '\\');
+                    }
                 });
             }
         });
@@ -136,6 +140,20 @@ final class StorageOps
         });
     }
 
+    /**
+     * Runs $callback holding an exclusive lock for the whole CSV store in $dataDir, so a
+     * read-modify-write (read the rows, change one, write them all back) isn't interleaved with
+     * another one and its change lost.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    public static function withStoreLock(string $dataDir, callable $callback)
+    {
+        return AtomicFile::locked(rtrim($dataDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . '.aiwaf-csv', $callback);
+    }
+
     public static function nowIso(): string
     {
         return date(DATE_ATOM);
@@ -171,7 +189,9 @@ final class StorageOps
      */
     private static function withFileLock(string $filePath, string $mode, callable $callback): void
     {
-        $fh = fopen($filePath, $mode);
+        // 'w' would empty the file before the lock is held, so readers could see it empty: open
+        // without truncating, and truncate once the lock is ours.
+        $fh = fopen($filePath, $mode === 'w' ? 'c' : $mode);
         if ($fh === false) {
             throw new \RuntimeException('Unable to open file: ' . $filePath);
         }
@@ -180,6 +200,10 @@ final class StorageOps
         try {
             if (!flock($fh, $lockType)) {
                 throw new \RuntimeException('Unable to lock file: ' . $filePath);
+            }
+            if ($mode === 'w') {
+                ftruncate($fh, 0);
+                rewind($fh);
             }
             $callback($fh);
         } finally {

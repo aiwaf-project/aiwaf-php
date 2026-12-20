@@ -266,7 +266,11 @@ class AIWAF
                 || $contentType === 'application/x-www-form-urlencoded' || $contentType === 'application/xml'
                 || $contentType === 'text/xml' || substr($contentType, -4) === '+xml'
                 || $contentType === 'multipart/form-data';
-            if ($_POST === [] && $inspectableType && !($contentType === 'multipart/form-data' && $_FILES !== [])) {
+            // Other or missing types: many apps decode JSON whatever the header says (Symfony's
+            // toArray(), json_decode(php://input)), so a body that looks like JSON or XML is
+            // inspected too. Anything else (images, other binary data) is left alone.
+            $sniffedType = !$inspectableType && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true);
+            if ($_POST === [] && ($inspectableType || $sniffedType) && !($contentType === 'multipart/form-data' && $_FILES !== [])) {
                 if ($providedBody !== null) {
                     $stream = fopen('php://temp', 'r+b');
                     if ($stream !== false) {
@@ -279,9 +283,14 @@ class AIWAF
                 if ($stream !== false) {
                     $rawBody = \AIWAF\Core\SqlInjectionPolicy::readBody($stream, $encoding, $inspectionLimit);
                     fclose($stream);
-                    $unreadableBody = $rawBody === null;
+                    if ($sniffedType) {
+                        $start = $rawBody !== null ? substr(ltrim(substr($rawBody, 0, 64)), 0, 1) : '';
+                        $rawBody = in_array($start, ['{', '[', '<'], true) ? $rawBody : null;
+                    } else {
+                        $unreadableBody = $rawBody === null;
+                    }
                 } else {
-                    $unreadableBody = true;
+                    $unreadableBody = !$sniffedType;
                 }
             }
         }
@@ -401,6 +410,8 @@ class AIWAF
                 'max_header_count' => (int) $runtimeConfig->get('header_validation.max_header_count', 100),
                 'max_user_agent_length' => (int) $runtimeConfig->get('header_validation.max_user_agent_length', 500),
                 'max_accept_length' => (int) $runtimeConfig->get('header_validation.max_accept_length', 4096),
+                'verify_crawlers' => (bool) $runtimeConfig->get('header_validation.verify_crawlers', true),
+                'client_ip' => $ip,
             ];
 
             $headerIssue = HeaderValidation::validate(
@@ -415,7 +426,10 @@ class AIWAF
                     Utils::log("Suspicious header profile detected but exempt IP skipped blocking: $ip ($headerIssue)");
                 } elseif ((bool) $runtimeConfig->get('header_validation.block_suspicious', true)) {
                     Utils::log("Suspicious header profile blocked: $ip ($headerIssue)");
-                    self::deny($ip, $headerIssue, 403, true, $runtimeConfig, 'header_validation');
+                    // A user agent alone is easy to get wrong (an unverified crawler, a script), so
+                    // it refuses the request but doesn't add the address to the blocklist.
+                    $uaOnly = strpos($headerIssue, 'Suspicious user agent') === 0;
+                    self::deny($ip, $headerIssue, 403, !$uaOnly, $runtimeConfig, 'header_validation');
                 } else {
                     Utils::log("Suspicious header profile detected (block disabled): $ip ($headerIssue)");
                 }
@@ -616,9 +630,17 @@ class AIWAF
                     null,
                     $honeypotCache
                 );
-                $timingAction = $timing->evaluate($ip, $method, $path,
-                    (float) $runtimeConfig->get('honeypot.min_form_time', 1.0),
-                    (float) $runtimeConfig->get('honeypot.max_page_time', 240.0));
+                // Only HTML form posts are timed: a JSON or other API call isn't a form someone fills in.
+                $postType = strtolower(trim(explode(';', (string) ($_SERVER['CONTENT_TYPE'] ?? ''), 2)[0]));
+                $formPost = in_array($postType, ['application/x-www-form-urlencoded', 'multipart/form-data'], true);
+                if ($method !== 'POST' || $formPost) {
+                    $referer = (string) ($_SERVER['HTTP_REFERER'] ?? '');
+                    $formPage = $referer !== '' ? parse_url($referer, PHP_URL_PATH) : null;
+                    $timingAction = $timing->evaluate($ip, $method, $path,
+                        (float) $runtimeConfig->get('honeypot.min_form_time', 1.0),
+                        (float) $runtimeConfig->get('honeypot.max_page_time', 240.0),
+                        is_string($formPage) ? $formPage : null);
+                }
             } catch (\Throwable $e) {
                 self::unavailable('Form timing check failed: ' . $e->getMessage());
             }

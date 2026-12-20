@@ -173,10 +173,11 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            $existing = $data['blacklist'][$ip] ?? null;
-            $data['blacklist'][$ip] = $this->buildBlockEntry($ip, $reason, $durationSeconds, $extendedInfo, $useReputation, $threshold, $existing);
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(function (array &$data) use ($ip, $reason, $durationSeconds, $extendedInfo, $useReputation, $threshold): bool {
+                $existing = $data['blacklist'][$ip] ?? null;
+                $data['blacklist'][$ip] = $this->buildBlockEntry($ip, $reason, $durationSeconds, $extendedInfo, $useReputation, $threshold, $existing);
+                return true;
+            });
             return;
         }
 
@@ -185,12 +186,15 @@ final class StorageBackend
         $entry = $this->buildBlockEntry($ip, $reason, $durationSeconds, $extendedInfo, $useReputation, $threshold, $existing);
         $stmt = $this->pdo()->prepare(
             'INSERT INTO aiwaf_blacklist (ip, reason, timestamp, expires_at, extended_json)
-             VALUES (:ip, :reason, :ts, :exp, :ext)
-             ON CONFLICT(ip) DO UPDATE SET
-               reason = excluded.reason,
-               timestamp = excluded.timestamp,
-               expires_at = excluded.expires_at,
-               extended_json = excluded.extended_json'
+             VALUES (:ip, :reason, :ts, :exp, :ext) '
+            . ($this->isMysql()
+                ? 'ON DUPLICATE KEY UPDATE reason = VALUES(reason), timestamp = VALUES(timestamp),
+                   expires_at = VALUES(expires_at), extended_json = VALUES(extended_json)'
+                : 'ON CONFLICT(ip) DO UPDATE SET
+                   reason = excluded.reason,
+                   timestamp = excluded.timestamp,
+                   expires_at = excluded.expires_at,
+                   extended_json = excluded.extended_json')
         );
         $stmt->execute([
             ':ip' => $ip,
@@ -220,9 +224,10 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            unset($data['blacklist'][$ip]);
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(static function (array &$data) use ($ip): bool {
+                unset($data['blacklist'][$ip]);
+                return true;
+            });
             return;
         }
 
@@ -296,20 +301,19 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
             $active = [];
-            $changed = false;
-            foreach ($data['blacklist'] as $ip => $entry) {
-                if ($this->isActive($entry)) {
-                    $active[] = $entry;
-                } else {
-                    unset($data['blacklist'][$ip]);
-                    $changed = true;
+            $this->updateJsonFile(function (array &$data) use (&$active): bool {
+                $changed = false;
+                foreach ($data['blacklist'] as $ip => $entry) {
+                    if ($this->isActive($entry)) {
+                        $active[] = $entry;
+                    } else {
+                        unset($data['blacklist'][$ip]);
+                        $changed = true;
+                    }
                 }
-            }
-            if ($changed) {
-                $this->writeJsonFile($data);
-            }
+                return $changed;
+            });
             return $active;
         }
 
@@ -418,15 +422,18 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            $data['keywords'][$kw] = ($data['keywords'][$kw] ?? 0) + $count;
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(static function (array &$data) use ($kw, $count): bool {
+                $data['keywords'][$kw] = ($data['keywords'][$kw] ?? 0) + $count;
+                return true;
+            });
             return;
         }
 
         $stmt = $this->pdo()->prepare(
-            'INSERT INTO aiwaf_keywords (keyword, count) VALUES (:kw, :cnt)
-             ON CONFLICT(keyword) DO UPDATE SET count = count + excluded.count'
+            'INSERT INTO aiwaf_keywords (keyword, count) VALUES (:kw, :cnt) '
+            . ($this->isMysql()
+                ? 'ON DUPLICATE KEY UPDATE count = count + VALUES(count)'
+                : 'ON CONFLICT(keyword) DO UPDATE SET count = aiwaf_keywords.count + excluded.count')
         );
         $stmt->execute([':kw' => $kw, ':cnt' => $count]);
     }
@@ -455,9 +462,10 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            unset($data['keywords'][$kw]);
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(static function (array &$data) use ($kw): bool {
+                unset($data['keywords'][$kw]);
+                return true;
+            });
             return;
         }
 
@@ -488,9 +496,10 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            $data['keywords'] = [];
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(static function (array &$data): bool {
+                $data['keywords'] = [];
+                return true;
+            });
             return;
         }
 
@@ -556,23 +565,24 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            if ($isAdd) {
-                if (!in_array($val, $data['allowlist'], true)) {
-                    $data['allowlist'][] = $val;
+            $this->updateJsonFile(static function (array &$data) use ($isAdd, $val): bool {
+                if ($isAdd) {
+                    if (!in_array($val, $data['allowlist'], true)) {
+                        $data['allowlist'][] = $val;
+                    }
+                } else {
+                    $data['allowlist'] = array_values(array_filter(
+                        $data['allowlist'],
+                        static fn (string $item): bool => $item !== $val
+                    ));
                 }
-            } else {
-                $data['allowlist'] = array_values(array_filter(
-                    $data['allowlist'],
-                    static fn (string $item): bool => $item !== $val
-                ));
-            }
-            $this->writeJsonFile($data);
+                return true;
+            });
             return true;
         }
 
         if ($isAdd) {
-            $stmt = $this->pdo()->prepare('INSERT OR IGNORE INTO aiwaf_allowlist (ip) VALUES (:ip)');
+            $stmt = $this->pdo()->prepare($this->insertIgnore('aiwaf_allowlist (ip) VALUES (:ip)'));
             $stmt->execute([':ip' => $val]);
         } else {
             $stmt = $this->pdo()->prepare('DELETE FROM aiwaf_allowlist WHERE ip = :ip');
@@ -628,16 +638,17 @@ final class StorageBackend
         }
 
         if ($this->backend === 'file') {
-            $data = $this->readJsonFile();
-            if ($remove) {
-                $data['geo_countries'] = array_values(array_filter(
-                    $data['geo_countries'],
-                    static fn (string $c): bool => $c !== $norm
-                ));
-            } elseif (!in_array($norm, $data['geo_countries'], true)) {
-                $data['geo_countries'][] = $norm;
-            }
-            $this->writeJsonFile($data);
+            $this->updateJsonFile(static function (array &$data) use ($remove, $norm): bool {
+                if ($remove) {
+                    $data['geo_countries'] = array_values(array_filter(
+                        $data['geo_countries'],
+                        static fn (string $c): bool => $c !== $norm
+                    ));
+                } elseif (!in_array($norm, $data['geo_countries'], true)) {
+                    $data['geo_countries'][] = $norm;
+                }
+                return true;
+            });
             return;
         }
 
@@ -645,7 +656,7 @@ final class StorageBackend
             $stmt = $this->pdo()->prepare('DELETE FROM aiwaf_geo_countries WHERE code = :code');
             $stmt->execute([':code' => $norm]);
         } else {
-            $stmt = $this->pdo()->prepare('INSERT OR IGNORE INTO aiwaf_geo_countries (code) VALUES (:code)');
+            $stmt = $this->pdo()->prepare($this->insertIgnore('aiwaf_geo_countries (code) VALUES (:code)'));
             $stmt->execute([':code' => $norm]);
         }
     }
@@ -776,9 +787,49 @@ final class StorageBackend
         if ($dir !== '' && $dir !== '.' && !is_dir($dir)) {
             mkdir($dir, 0777, true);
         }
-        $tmp = $this->filePath . '.tmp.' . getmypid();
-        file_put_contents($tmp, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), LOCK_EX);
-        @rename($tmp, $this->filePath);
+        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            error_log('[AIWAF] Cannot encode the store ' . $this->filePath . ': ' . json_last_error_msg() . '; it was left unchanged.');
+            return;
+        }
+        // Logged rather than thrown: the request being blocked is still refused.
+        if (!AtomicFile::write($this->filePath, $json)) {
+            error_log('[AIWAF] Cannot write the store ' . $this->filePath . ' (is the disk full?); it was left unchanged.');
+        }
+    }
+
+    /**
+     * Reads the store, applies $change and writes it back, holding an exclusive lock on a file
+     * beside it throughout, so changes made at the same time by other requests aren't lost.
+     *
+     * @param callable(array<string, mixed>&): bool $change returns whether to write the result
+     */
+    private function updateJsonFile(callable $change): void
+    {
+        AtomicFile::locked($this->filePath, function () use ($change): void {
+            $data = $this->readJsonFile();
+            if ($change($data)) {
+                $this->writeJsonFile($data);
+            }
+        });
+    }
+
+    private function isMysql(): bool
+    {
+        return strtolower((string) $this->pdo()->getAttribute(PDO::ATTR_DRIVER_NAME)) === 'mysql';
+    }
+
+    /** "INSERT ... unless the key exists", in the database's own syntax. */
+    private function insertIgnore(string $target): string
+    {
+        $driver = strtolower((string) $this->pdo()->getAttribute(PDO::ATTR_DRIVER_NAME));
+        if ($driver === 'mysql') {
+            return 'INSERT IGNORE INTO ' . $target;
+        }
+        if ($driver === 'pgsql') {
+            return 'INSERT INTO ' . $target . ' ON CONFLICT DO NOTHING';
+        }
+        return 'INSERT OR IGNORE INTO ' . $target;
     }
 
     private function pdo(): PDO
@@ -802,22 +853,23 @@ final class StorageBackend
 
         $pdo = new PDO($dsn);
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        // VARCHAR keys: MySQL can't index TEXT without a length (SQLite treats both alike).
         $pdo->exec('CREATE TABLE IF NOT EXISTS aiwaf_blacklist (
-            ip TEXT PRIMARY KEY,
+            ip VARCHAR(64) PRIMARY KEY,
             reason TEXT NOT NULL,
             timestamp REAL NOT NULL,
             expires_at REAL NULL,
             extended_json TEXT NOT NULL
         )');
         $pdo->exec('CREATE TABLE IF NOT EXISTS aiwaf_keywords (
-            keyword TEXT PRIMARY KEY,
+            keyword VARCHAR(255) PRIMARY KEY,
             count INTEGER NOT NULL DEFAULT 1
         )');
         $pdo->exec('CREATE TABLE IF NOT EXISTS aiwaf_allowlist (
-            ip TEXT PRIMARY KEY
+            ip VARCHAR(255) PRIMARY KEY
         )');
         $pdo->exec('CREATE TABLE IF NOT EXISTS aiwaf_geo_countries (
-            code TEXT PRIMARY KEY
+            code VARCHAR(8) PRIMARY KEY
         )');
 
         $this->pdo = $pdo;

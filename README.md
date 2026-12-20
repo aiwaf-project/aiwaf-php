@@ -370,7 +370,9 @@ php bin/aiwaf-detect [--force-ai] [--disable-ai]                          # Stan
 `AIWAF\Core\StorageBackend` unifies IP blocklist, dynamic keyword, allowlist, and GeoIP country state across:
 - `file` (default in runtime `Config::toRuntimeConfig()`): uses lock-protected JSON (`blocked_ips.json` / `dynamic_keywords.json` or unified `AIWAF_STORAGE_FILE_PATH`).
 - `csv`: canonical CSV files (`blocklist.csv`, `allowlist.csv`, `keywords.csv`, `geo_blocked_countries.csv`, `path_exemptions.csv`) under `AIWAF_DATA_DIR` via `PolicyCsvStorage`.
-- `db`: PDO SQLite (`AIWAF_STORAGE_DB_PATH` defaulting to `<data_dir>/aiwaf_storage.sqlite`, or custom `AIWAF_STORAGE_DB_DSN`).
+- `db`: PDO SQLite (`AIWAF_STORAGE_DB_PATH` defaulting to `<data_dir>/aiwaf_storage.sqlite`), or MySQL/MariaDB through `AIWAF_STORAGE_DB_DSN`.
+
+The `file` and `csv` backends hold a lock from reading a file to writing it back, so changes made at the same time by several PHP workers are all kept, and they replace a file only once its new version is written in full (a full disk leaves the old file in place and logs an error).
 - `memory`: in-process array storage (useful for unit tests and long-running Swoole/RoadRunner/Octane workers).
 
 ### Rate-Limit Drivers (`AIWAF_RATE_LIMIT_BACKEND` / `RateLimiter::initAdapter`)
@@ -440,7 +442,21 @@ Supported training log sources (`AIWAF_ACCESS_LOG`):
 
 ## Configuration Reference
 
-Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON file (`RuntimeConfig::loadFromFile`) -> environment variables (`RuntimeConfig::loadFromEnvironment`) -> code/static overrides (`Config::$*`, `RuntimeConfig::update`).
+Configuration loads in layers: `RuntimeConfig` defaults -> optional JSON file (`AIWAF_CONFIG_FILE`) -> environment variables -> code/static overrides (`Config::$*`) -> Laravel's `config/aiwaf.php` -> settings given with `Config::useSettings()`.
+
+To set AIWAF from code, as a host that keeps its settings elsewhere would (a WordPress plugin's options, say), call `Config::useSettings()` before `AIWAF::protect()`. The array is shaped like the config file, with sections as nested arrays, and a dotted key sets one value:
+
+```php
+use AIWAF\Config;
+
+Config::useSettings([
+    'profile' => 'strict',
+    'storage' => ['backend' => 'db', 'db_dsn' => 'sqlite:/var/lib/aiwaf/aiwaf.sqlite'],
+    'rate_limiting.max_requests' => 30,
+]);
+```
+
+These settings win over every other layer, and the profile's defaults never change a value given here. A list replaces the default list. Each call replaces the previous settings; `Config::useSettings([])` clears them.
 
 ### Key Environment Variables
 
@@ -481,8 +497,10 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_RATE_MANIFEST_LIMITS` | `rate_limiting.manifest_limits`: how the route manifest's suggested limits combine with the global limit (`tighten` \| `replace` \| `off`) | `tighten` |
 | `AIWAF_RATE_SOFT_BLOCK_BLOCKLIST` | `rate_limiting.soft_block_blocklist` | `false` |
 | `AIWAF_HONEYPOT_ENABLED` | `honeypot.enabled` | `true` |
+| `AIWAF_VERIFY_CRAWLERS` | `header_validation.verify_crawlers`: let Google, Bing, Apple, Yandex and Baidu crawlers through when DNS confirms the address is theirs (reverse lookup, then forward lookup). A user agent that only claims to be one is refused but not added to the blocklist. Link previews and uptime monitors are trusted on their user agent | `true` |
+| `AIWAF_TRUST_LEGITIMATE_BOTS` | `header_validation.trust_legitimate_bots`: trust those search crawlers on their user agent too, skipping the DNS check | `false` |
 | `AIWAF_HONEYPOT_FIELD_NAME` | Honeypot field name rendered and checked | `aiwaf_honeytrap` |
-| `AIWAF_HONEYPOT_MIN_FORM_TIME` / `_MAX_PAGE_TIME` | Form timing bounds (seconds) | `1.0` / `240.0` |
+| `AIWAF_HONEYPOT_MIN_FORM_TIME` / `_MAX_PAGE_TIME` | Form timing bounds (seconds), per client and page: timed from loading the page named by the form post's `Referer` (or the post's own path). Only HTML form posts (`application/x-www-form-urlencoded`, `multipart/form-data`) are timed; JSON and other API calls are not | `1.0` / `240.0` |
 | `AIWAF_MIN_FORM_TIME` | Alias for `AIWAF_HONEYPOT_MIN_FORM_TIME` | `1.0` |
 | `AIWAF_UUID_TAMPER_ENABLED` / `_SCORE_BLOCK_THRESHOLD` | UUID validation & rolling 404 score threshold | `true` / `5` |
 | `AIWAF_GEO_BLOCK_ENABLED` / `_ALLOW_COUNTRIES` / `_BLOCK_COUNTRIES` | GeoIP country enforcement | `false` / `[]` / `[]` |

@@ -423,4 +423,25 @@ PHP);
         }
         @rmdir($dir);
     }
+
+    public function testAccessLogFieldsCannotForgeLinesOrFormulas(): void
+    {
+        $logDir = sys_get_temp_dir() . '/aiwaf_access_' . bin2hex(random_bytes(4));
+        $entry = ['ip' => '203.0.113.9', 'method' => 'GET', 'path' => '/a b" 200 0 "x" "y', 'user_agent' => '=HYPERLINK("http://example.test")', 'referer' => '-'];
+        try {
+            $cfg = new \AIWAF\Core\RuntimeConfig(['logging_middleware' => ['enabled' => true, 'log_dir' => $logDir, 'log_format' => 'combined']]);
+            $line = (string) file_get_contents((string) \AIWAF\Core\AccessLogger::record($cfg, $entry));
+            $this->assertStringContainsString('"GET /a%20b%22%20200%200%20%22x%22%20%22y HTTP/1.1" 200', $line);
+
+            $cfg = new \AIWAF\Core\RuntimeConfig(['logging_middleware' => ['enabled' => true, 'log_dir' => $logDir, 'log_format' => 'csv']]);
+            $handle = fopen((string) \AIWAF\Core\AccessLogger::record($cfg, $entry), 'r');
+            fgetcsv($handle, 0, ',', '"', '\\');
+            $row = fgetcsv($handle, 0, ',', '"', '\\');
+            fclose($handle);
+            $this->assertStringStartsWith("'=HYPERLINK(", $row[7], 'shown as text, not run as a formula');
+            $this->assertSame('-', $row[8], 'the placeholder is left as it is');
+        } finally {
+            exec('rm -rf ' . escapeshellarg($logDir));
+        }
+    }
 }

@@ -12,6 +12,20 @@ final class BlacklistManager
         bool $useReputation = false,
         int $permanentThreshold = 5
     ): void {
+        AtomicFile::locked($path, static function () use ($ip, $path, $reason, $duration, $extendedRequestInfo, $useReputation, $permanentThreshold): void {
+            self::lockedBlock($ip, $path, $reason, $duration, $extendedRequestInfo, $useReputation, $permanentThreshold);
+        });
+    }
+
+    private static function lockedBlock(
+        string $ip,
+        string $path,
+        string $reason,
+        ?int $duration,
+        ?array $extendedRequestInfo,
+        bool $useReputation,
+        int $permanentThreshold
+    ): void {
         $entries = self::readEntries($path);
         $now = microtime(true);
 
@@ -75,10 +89,12 @@ final class BlacklistManager
 
     public static function unblock(string $ip, string $path): void
     {
-        $entries = array_values(array_filter(self::readEntries($path), static function (array $entry) use ($ip): bool {
-            return (string) ($entry['ip'] ?? '') !== $ip;
-        }));
-        self::writeEntries($path, $entries);
+        AtomicFile::locked($path, static function () use ($ip, $path): void {
+            $entries = array_values(array_filter(self::readEntries($path), static function (array $entry) use ($ip): bool {
+                return (string) ($entry['ip'] ?? '') !== $ip;
+            }));
+            self::writeEntries($path, $entries);
+        });
     }
 
     public static function isBlocked(string $ip, string $path): bool
@@ -100,7 +116,11 @@ final class BlacklistManager
         }
 
         if ($changed) {
-            self::writeEntries($path, self::activeEntries($entries));
+            // Pruned from the file as it is now, not from the copy read above, so a block added
+            // meanwhile by another request isn't dropped.
+            AtomicFile::locked($path, static function () use ($path): void {
+                self::writeEntries($path, self::activeEntries(self::readEntries($path)));
+            });
         }
 
         return false;
@@ -231,7 +251,10 @@ final class BlacklistManager
             mkdir($dir, 0777, true);
         }
 
-        file_put_contents($path, json_encode(array_values($entries), JSON_PRETTY_PRINT));
+        // Written beside the file and moved into place, so readers never see it part-written.
+        if (!AtomicFile::write($path, (string) json_encode(array_values($entries), JSON_PRETTY_PRINT))) {
+            error_log('[AIWAF] Cannot write the blocklist ' . $path . ' (is the disk full?); it was left unchanged.');
+        }
     }
 
     /**

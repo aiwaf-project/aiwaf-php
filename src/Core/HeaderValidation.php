@@ -22,6 +22,106 @@ final class HeaderValidation
         '/mozilla\/4\.0$/i',
     ];
 
+    /**
+     * Crawlers whose addresses can be confirmed by DNS: the address's reverse name ends in one of
+     * these domains, and that name resolves back to the address.
+     */
+    private const VERIFIABLE_CRAWLERS = [
+        '/googlebot|google-inspectiontool|googleother|storebot-google|adsbot-google|mediapartners-google|feedfetcher-google/i'
+            => ['.googlebot.com', '.google.com', '.googleusercontent.com'],
+        '/bingbot|adidxbot|bingpreview|msnbot/i' => ['.search.msn.com'],
+        '/applebot/i' => ['.applebot.apple.com'],
+        '/yandex(bot|images|mobilebot)/i' => ['.yandex.ru', '.yandex.net', '.yandex.com'],
+        '/baiduspider/i' => ['.crawl.baidu.com', '.crawl.baidu.jp'],
+    ];
+
+    /** The refusal for a User-Agent naming a search crawler that DNS didn't confirm. */
+    public const UNVERIFIED_CRAWLER_REASON = 'Suspicious user agent: unverified crawler';
+
+    /** @var array<string, bool> address|domains => verified, per process */
+    private static array $crawlerChecks = [];
+
+    /**
+     * The DNS domains of the search crawler $userAgent names, or null when it names none.
+     *
+     * @return array<int, string>|null
+     */
+    public static function claimedCrawlerDomains(string $userAgent): ?array
+    {
+        if ($userAgent === '') {
+            return null;
+        }
+        foreach (self::VERIFIABLE_CRAWLERS as $pattern => $domains) {
+            if (preg_match($pattern, $userAgent) === 1) {
+                return $domains;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * True when $userAgent names a crawler that can be checked by DNS and $ip is confirmed as
+     * one of its addresses. Answers are kept per process, and in APCu for a day when it's there.
+     */
+    public static function isVerifiedCrawler(string $userAgent, string $ip): bool
+    {
+        if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return false;
+        }
+        $domains = self::claimedCrawlerDomains($userAgent);
+        if ($domains !== null) {
+            $cacheKey = $ip . '|' . implode(',', $domains);
+            if (isset(self::$crawlerChecks[$cacheKey])) {
+                return self::$crawlerChecks[$cacheKey];
+            }
+            $apcuKey = 'aiwaf:crawler:' . hash('sha256', $cacheKey);
+            $apcu = function_exists('apcu_enabled') && apcu_enabled();
+            if ($apcu) {
+                $cached = apcu_fetch($apcuKey, $found);
+                if ($found) {
+                    return self::$crawlerChecks[$cacheKey] = (bool) $cached;
+                }
+            }
+            $verified = self::confirmByDns($ip, $domains);
+            self::$crawlerChecks[$cacheKey] = $verified;
+            if ($apcu) {
+                apcu_store($apcuKey, $verified, 86400);
+            }
+            return $verified;
+        }
+        return false;
+    }
+
+    /** @param array<int, string> $domains */
+    private static function confirmByDns(string $ip, array $domains): bool
+    {
+        $host = @gethostbyaddr($ip);
+        if (!is_string($host) || $host === '' || $host === $ip) {
+            return false;
+        }
+        $host = strtolower(rtrim($host, '.'));
+        $matches = false;
+        foreach ($domains as $domain) {
+            if (substr($host, -strlen($domain)) === $domain) {
+                $matches = true;
+                break;
+            }
+        }
+        if (!$matches) {
+            return false;
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return in_array($ip, @gethostbynamel($host) ?: [], true);
+        }
+        $want = @inet_pton($ip);
+        foreach (@dns_get_record($host, DNS_AAAA) ?: [] as $record) {
+            if (isset($record['ipv6']) && @inet_pton((string) $record['ipv6']) === $want) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private const LEGITIMATE_BOTS = [
         '/googlebot/i', '/bingbot/i', '/slurp/i', '/duckduckbot/i', '/baiduspider/i', '/yandexbot/i',
         '/facebookexternalhit/i', '/twitterbot/i', '/linkedinbot/i', '/whatsapp/i', '/telegrambot/i',
@@ -72,6 +172,16 @@ final class HeaderValidation
             return 'Accept header longer than ' . $maxAcceptLength . ' chars';
         }
 
+        $trustLegitimateBots = isset($options['trust_legitimate_bots']) ? (bool) $options['trust_legitimate_bots'] : true;
+        // A User-Agent can claim anything, so one naming a search crawler (Googlebot, Bingbot,
+        // Applebot, YandexBot, Baiduspider) passes only once DNS confirms its address as the search
+        // engine's, and is refused otherwise. trust_legitimate_bots skips the DNS check.
+        if (($options['verify_crawlers'] ?? false) && !$trustLegitimateBots && self::claimedCrawlerDomains($userAgent) !== null) {
+            return self::isVerifiedCrawler($userAgent, (string) ($options['client_ip'] ?? ''))
+                ? null
+                : self::UNVERIFIED_CRAWLER_REASON;
+        }
+
         $resolvedRequiredHeaders = self::resolveRequiredHeaders($requiredHeaders, $method ?? (string) ($server['REQUEST_METHOD'] ?? ''));
 
         $missing = [];
@@ -84,15 +194,14 @@ final class HeaderValidation
             return 'Missing required headers: ' . implode(', ', $missing);
         }
 
-        $trustLegitimateBots = isset($options['trust_legitimate_bots']) ? (bool) $options['trust_legitimate_bots'] : true;
         $legitimatePatterns = self::buildLegitimatePatterns($options);
         $suspiciousPatterns = self::buildSuspiciousPatterns($options);
 
-        if ($trustLegitimateBots) {
-            foreach ($legitimatePatterns as $pattern) {
-                if ($userAgent !== '' && RegexGuard::match($pattern, $userAgent) === 1) {
-                    return null;
-                }
+        // Other listed bots (link previews, uptime monitors) publish no DNS check and are trusted
+        // on their User-Agent, as are search crawlers when verify_crawlers is off.
+        foreach ($legitimatePatterns as $pattern) {
+            if ($userAgent !== '' && RegexGuard::match($pattern, $userAgent) === 1) {
+                return null;
             }
         }
 

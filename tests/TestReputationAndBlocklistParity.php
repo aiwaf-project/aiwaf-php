@@ -52,6 +52,7 @@ class TestReputationAndBlocklistParity extends TestCase
             $this->assertTrue($e3['permanent']);
         } finally {
             @unlink($path);
+            @unlink($path . '.lock');
         }
     }
 
@@ -83,7 +84,7 @@ class TestReputationAndBlocklistParity extends TestCase
             $storage->updateCountry('KP', true);
             $this->assertSame([], $storage->readGeoBlockedCountries());
         } finally {
-            foreach (glob($dir . '/*') ?: [] as $f) {
+            foreach (array_merge(glob($dir . '/*') ?: [], glob($dir . '/.aiwaf-*') ?: []) as $f) {
                 @unlink($f);
             }
             @rmdir($dir);

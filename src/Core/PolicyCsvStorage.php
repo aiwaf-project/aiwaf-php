@@ -65,6 +65,11 @@ final class PolicyCsvStorage
      */
     public function blockIp(string $ip, string $reason, ?array $info = null, ?int $duration = null): array
     {
+        return StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedBlockIp($ip, $reason, $info, $duration));
+    }
+
+    private function lockedBlockIp(string $ip, string $reason, ?array $info, ?int $duration): array
+    {
         $now = (float) ($this->clock)();
         $existing = $this->getBlock($ip) ?? [];
         $decision = Reputation::evaluate($existing, $reason, $now);
@@ -93,6 +98,11 @@ final class PolicyCsvStorage
 
     public function unblockIp(string $ip): bool
     {
+        return StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedUnblockIp($ip));
+    }
+
+    private function lockedUnblockIp(string $ip): bool
+    {
         $blocks = $this->readBlocklistMap();
         if (!isset($blocks[$ip])) {
             return false;
@@ -111,6 +121,11 @@ final class PolicyCsvStorage
     }
 
     public function updateExemption(string $operation, string $value): bool
+    {
+        return StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedUpdateExemption($operation, $value));
+    }
+
+    private function lockedUpdateExemption(string $operation, string $value): bool
     {
         $op = strtolower(trim($operation));
         $remove = $op === 'remove' || strpos($op, 'remove_') === 0;
@@ -142,6 +157,11 @@ final class PolicyCsvStorage
 
     public function addKeyword(string $keyword): void
     {
+        StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedAddKeyword($keyword));
+    }
+
+    private function lockedAddKeyword(string $keyword): void
+    {
         $existing = $this->readKeywords();
         if (in_array($keyword, $existing, true)) {
             return;
@@ -150,6 +170,11 @@ final class PolicyCsvStorage
     }
 
     public function removeKeyword(string $keyword): bool
+    {
+        return StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedRemoveKeyword($keyword));
+    }
+
+    private function lockedRemoveKeyword(string $keyword): bool
     {
         $existing = $this->readKeywords();
         if (!in_array($keyword, $existing, true)) {
@@ -176,6 +201,11 @@ final class PolicyCsvStorage
     }
 
     public function updateCountry(string $code, bool $remove = false): void
+    {
+        StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedUpdateCountry($code, $remove));
+    }
+
+    private function lockedUpdateCountry(string $code, bool $remove): void
     {
         $code = strtoupper(trim($code));
         if ($code === '') {
@@ -206,6 +236,11 @@ final class PolicyCsvStorage
     }
 
     public function updatePathExemption(string $path, string $reason = '', bool $remove = false): bool
+    {
+        return StorageOps::withStoreLock($this->dataDir, fn () => $this->lockedUpdatePathExemption($path, $reason, $remove));
+    }
+
+    private function lockedUpdatePathExemption(string $path, string $reason, bool $remove): bool
     {
         $norm = trim($path);
         if ($norm === '') {
@@ -250,6 +285,8 @@ final class PolicyCsvStorage
         }
         $map = [];
         try {
+            // A writer holds an exclusive lock while it rewrites the file.
+            flock($fh, LOCK_SH);
             $header = fgetcsv($fh, 0, ',', '"', '\\');
             if (!is_array($header)) {
                 return [];

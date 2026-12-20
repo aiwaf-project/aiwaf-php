@@ -287,11 +287,11 @@ class TestRouteHandlers extends TestCase
             . "\$router = new Illuminate\\Routing\\Router(new Illuminate\\Events\\Dispatcher(\$app), \$app);\n"
             . "\$router->domain('wholesale.example.com')->post('orders', 'App\\\\Http\\\\Controllers\\\\WholesaleController@store');\n"
             . "\$router->domain('retail.example.com')->post('orders', 'App\\\\Http\\\\Controllers\\\\RetailController@store');\n"
-            . "\$request = Illuminate\\Http\\Request::create('http://wholesale.example.com/orders', 'POST', \$_POST);\n"
+            . "\$request = Illuminate\\Http\\Request::create('http://wholesale.example.com/orders', 'POST', \$_POST, [], [], ['REMOTE_ADDR' => '198.51.100.63', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'HTTP_ACCEPT' => 'text/html']);\n"
             . "\$route = \$router->getRoutes()->match(\$request);\n"
             . "\$request->setRouteResolver(static fn () => \$route);\n"
-            . "(new AIWAF\\Frameworks\\Laravel\\AiwafMiddleware())->handle(\$request, static fn () => new Illuminate\\Http\\Response('ok'));\n"
-            . "echo 'passed';\n");
+            . "\$response = (new AIWAF\\Frameworks\\Laravel\\AiwafMiddleware())->handle(\$request, static fn () => new Illuminate\\Http\\Response('ok'));\n"
+            . "echo \$response->getStatusCode() === 200 ? 'passed' : \$response->getContent();\n");
         $run = function (string $field) use ($script): string {
             exec('AIWAF_STORAGE_BACKEND=memory AIWAF_DISABLE_AI=1 AIWAF_RATE_LIMITING_ENABLED=false AIWAF_LOGGING_MIDDLEWARE_ENABLED=false '
                 . 'AIWAF_HEADER_VALIDATION_ENABLED=false AIWAF_ROUTE_SCHEMA_MODE=enforce AIWAF_STRICT_INPUTS=true '

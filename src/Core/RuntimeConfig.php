@@ -175,6 +175,7 @@ final class RuntimeConfig
             'AIWAF_HEADER_QUALITY_MIN_SCORE' => ['header_validation.quality_threshold', 'int'],
             'AIWAF_HEADER_EXEMPT_PATHS' => ['header_validation.exempt_paths', 'list'],
             'AIWAF_TRUST_LEGITIMATE_BOTS' => ['header_validation.trust_legitimate_bots', 'bool'],
+            'AIWAF_VERIFY_CRAWLERS' => ['header_validation.verify_crawlers', 'bool'],
             'AIWAF_RATE_LIMITING_ENABLED' => ['rate_limiting.enabled', 'bool'],
             'AIWAF_RATE_LIMIT_BACKEND' => ['rate_limiting.backend', 'string'],
             'AIWAF_RATE_CACHE_BACKEND' => ['rate_limiting.backend', 'string'],
@@ -427,6 +428,7 @@ final class RuntimeConfig
                 'custom_suspicious_patterns' => [],
                 'custom_legitimate_patterns' => [],
                 'trust_legitimate_bots' => false,
+                'verify_crawlers' => true,
             ],
             'rate_limiting' => [
                 'enabled' => true,

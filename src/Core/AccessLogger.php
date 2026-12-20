@@ -49,13 +49,13 @@ final class AccessLogger
                 fputcsv($fh, [
                     gmdate('c', (int) $timestamp),
                     $ip,
-                    $method,
-                    $path,
+                    self::csvCell($method),
+                    self::csvCell($path),
                     $status,
                     sprintf('%.6f', $responseTime),
                     $bytes,
-                    $userAgent,
-                    $referer,
+                    self::csvCell($userAgent),
+                    self::csvCell($referer),
                 ]);
                 flock($fh, LOCK_UN);
                 fclose($fh);
@@ -83,8 +83,8 @@ final class AccessLogger
                 '%s - - [%s] "%s %s HTTP/1.1" %d %d "%s" "%s" response-time=%dms',
                 $ip,
                 $clfDate,
-                $method,
-                $path,
+                self::requestLineToken($method),
+                self::requestLineToken($path),
                 $status,
                 $bytes,
                 $referer !== '' ? $referer : '-',
@@ -95,5 +95,27 @@ final class AccessLogger
 
         @file_put_contents($filePath, $line, FILE_APPEND | LOCK_EX);
         return $filePath;
+    }
+
+    /**
+     * A client-supplied value as a CSV cell. One starting with =, +, -, @, a tab or a carriage
+     * return would run as a formula when the log is opened in a spreadsheet, so it gets a leading
+     * apostrophe, which spreadsheets show as text.
+     */
+    private static function csvCell(string $value): string
+    {
+        return $value !== '' && $value !== '-' && strpbrk($value[0], "=+-@\t\r") !== false ? "'" . $value : $value;
+    }
+
+    /**
+     * The method or path in the combined format's quoted request line: a space, quote, backslash
+     * or control character would let a request forge the fields after it, so they are
+     * percent-encoded, as they would be on the wire.
+     */
+    private static function requestLineToken(string $value): string
+    {
+        return (string) preg_replace_callback('/[\x00-\x20"\\\\\x7f]/', static function (array $m): string {
+            return sprintf('%%%02X', ord($m[0]));
+        }, $value);
     }
 }

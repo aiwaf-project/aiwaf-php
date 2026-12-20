@@ -300,6 +300,71 @@ final class TestPsr15Middleware extends TestCase
         $this->assertSame(200, $response->getStatusCode(), (string) $response->getBody());
     }
 
+    public function testAJsonBodyIsInspectedWhateverItsContentType(): void
+    {
+        $this->env('AIWAF_STORAGE_BACKEND', 'memory');
+        $this->env('AIWAF_HONEYPOT_ENABLED', 'false');
+        \AIWAF\Core\StorageBackend::resetMemory();
+        $factory = new HttpFactory();
+        $injection = '{"q":"1\' UNION SELECT password FROM users --"}';
+        try {
+            foreach (['text/plain', 'application/octet-stream', null] as $type) {
+                $headers = $type === null ? [] : ['Content-Type' => $type];
+                $response = (new AiwafMiddleware($factory, $factory))->process(
+                    self::request('POST', '203.0.113.' . random_int(10, 250), $injection, $headers), $this->handler($seen));
+                $this->assertSame(403, $response->getStatusCode(), 'Content-Type ' . ($type ?? 'none'));
+            }
+            // A body that isn't JSON or XML under another type (an image, say) is left alone.
+            $response = (new AiwafMiddleware($factory, $factory))->process(
+                self::request('POST', '203.0.113.251', "GIF89a SELECT ' OR 1=1 --", ['Content-Type' => 'image/gif']), $this->handler($seen));
+            $this->assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        } finally {
+            \AIWAF\Core\StorageBackend::resetMemory();
+        }
+    }
+
+    public function testOnlyFormPostsAreTimed(): void
+    {
+        $this->env('AIWAF_STORAGE_BACKEND', 'memory');
+        $this->env('AIWAF_HONEYPOT_STATE_DIR', $this->tmpDir . '/timing');
+        $this->env('AIWAF_HONEYPOT_MIN_FORM_TIME', '5');
+        \AIWAF\Core\StorageBackend::resetMemory();
+        $factory = new HttpFactory();
+        $process = function (ServerRequest $request): int {
+            $factory = new HttpFactory();
+            return (new AiwafMiddleware($factory, $factory))->process($request, $this->handler($seen))->getStatusCode();
+        };
+        try {
+            $ip = '203.0.113.' . random_int(10, 250);
+            $this->assertSame(200, $process(self::request('GET', $ip)));
+            // An API call straight after loading a page is not a form filled in too quickly.
+            $this->assertSame(200, $process(self::request('POST', $ip, '{"qty":1}', ['Content-Type' => 'application/json'])));
+            // A form post straight after is.
+            $this->assertSame(403, $process(self::request('POST', $ip, 'qty=1', ['Content-Type' => 'application/x-www-form-urlencoded'])));
+        } finally {
+            \AIWAF\Core\StorageBackend::resetMemory();
+        }
+    }
+
+    public function testAUserAgentAloneRefusesTheRequestButDoesNotBlocklist(): void
+    {
+        $this->env('AIWAF_STORAGE_BACKEND', 'memory');
+        $this->env('AIWAF_HEADER_VALIDATION_ENABLED', 'true');
+        \AIWAF\Core\StorageBackend::resetMemory();
+        $factory = new HttpFactory();
+        $ip = '203.0.113.' . random_int(10, 250);
+        try {
+            // Claims to be Google's crawler from an address that isn't Google's.
+            $response = (new AiwafMiddleware($factory, $factory))->process(
+                self::request('GET', $ip, '', ['User-Agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)']),
+                $this->handler($seen));
+            $this->assertSame(403, $response->getStatusCode());
+            $this->assertFalse(\AIWAF\IPBlocker::isBlocked($ip), 'refused, not blocklisted');
+        } finally {
+            \AIWAF\Core\StorageBackend::resetMemory();
+        }
+    }
+
     public function testForwardingHeadersAreIgnoredWithoutAPeer(): void
     {
         // The request's own X-Forwarded-For must not stand in for a missing client address.
@@ -474,21 +539,22 @@ final class TestPsr15Middleware extends TestCase
                     $b = $this->body;
                     return new class($b) implements StreamInterface {
                         private string $data;
+                        private int $pos = 0;
                         public function __construct(string $data) { $this->data = $data; }
                         public function __toString(): string { return $this->data; }
                         public function close(): void {}
                         public function detach() { return null; }
                         public function getSize(): ?int { return strlen($this->data); }
-                        public function tell(): int { return 0; }
-                        public function eof(): bool { return true; }
+                        public function tell(): int { return $this->pos; }
+                        public function eof(): bool { return $this->pos >= strlen($this->data); }
                         public function isSeekable(): bool { return true; }
-                        public function seek(int $offset, int $whence = SEEK_SET): void {}
-                        public function rewind(): void {}
+                        public function seek(int $offset, int $whence = SEEK_SET): void { $this->pos = $offset; }
+                        public function rewind(): void { $this->pos = 0; }
                         public function isWritable(): bool { return false; }
                         public function write(string $string): int { return 0; }
                         public function isReadable(): bool { return true; }
-                        public function read(int $length): string { return $this->data; }
-                        public function getContents(): string { return $this->data; }
+                        public function read(int $length): string { $chunk = (string) substr($this->data, $this->pos, $length); $this->pos += strlen($chunk); return $chunk; }
+                        public function getContents(): string { $rest = (string) substr($this->data, $this->pos); $this->pos = strlen($this->data); return $rest; }
                         public function getMetadata(?string $key = null) { return null; }
                     };
                 }
@@ -600,6 +666,7 @@ final class TestPsr15Middleware extends TestCase
                 $handler
             );
             self::assertSame(403, $bodySqliResponse->getStatusCode());
+            self::assertStringContainsString('sql', (string) $bodySqliResponse->getBody(), 'refused for the injection, not its timing');
             self::assertSame(1, $handler->calls);
 
             // Globals and BlockResponses interceptor must be restored.

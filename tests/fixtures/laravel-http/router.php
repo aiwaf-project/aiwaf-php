@@ -40,4 +40,5 @@ $request->setRouteResolver(static function () use ($route) {
 $response = (new AiwafMiddleware())->handle($request, static function () use ($route) {
     return new Response($route->getActionName());
 });
+http_response_code($response->getStatusCode());
 echo $response->getContent();

@@ -94,4 +94,39 @@ final class TestSymfonySubscriber extends TestCase
         $this->assertCount(1, RequestHistory::get('198.51.100.5', $now, 60.0), 'Recorded under the client AIWAF resolved');
         $this->assertCount(0, RequestHistory::get('10.0.0.2', $now, 60.0), 'Not under the proxy Symfony sees');
     }
+
+    public function testAWorkerRequestIsCheckedFromTheRequestObjectWithoutExit(): void
+    {
+        putenv('AIWAF_STORAGE_BACKEND=memory');
+        // A worker's own globals say nothing about the request it is handling.
+        $saved = [$_SERVER, $_GET, $_POST];
+        $_GET = [];
+        $_POST = [];
+        $kernel = $this->createMock(HttpKernelInterface::class);
+        $server = ['REMOTE_ADDR' => '203.0.113.71', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'HTTP_ACCEPT' => 'text/html'];
+        try {
+            $request = SymfonyRequest::create('/search', 'GET', ['q' => "1' UNION SELECT password FROM users --"], [], [], $server);
+            $event = new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST);
+            (new AiwafSubscriber())->onKernelRequest($event);
+            $this->assertNotNull($event->getResponse(), 'the injection in the request object is refused');
+            $this->assertSame(403, $event->getResponse()->getStatusCode());
+            $this->assertSame([$saved[0], [], []], [$_SERVER, $_GET, $_POST], 'globals restored');
+            $this->assertNull(\AIWAF\Core\BlockResponses::setInterceptor(null), 'interceptor restored');
+
+            // The body, under the CLI where php://input holds nothing.
+            $request = SymfonyRequest::create('/api/search', 'POST', [], [], [], $server + ['CONTENT_TYPE' => 'application/json'],
+                '{"q":"1\' UNION SELECT password FROM users --"}');
+            $event = new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST);
+            (new AiwafSubscriber())->onKernelRequest($event);
+            $this->assertSame(403, $event->getResponse() ? $event->getResponse()->getStatusCode() : 200);
+
+            $request = SymfonyRequest::create('/search', 'GET', ['q' => 'shoes'], [], [], $server);
+            $event = new RequestEvent($kernel, $request, HttpKernelInterface::MAIN_REQUEST);
+            (new AiwafSubscriber())->onKernelRequest($event);
+            $this->assertNull($event->getResponse());
+        } finally {
+            [$_SERVER, $_GET, $_POST] = $saved;
+            putenv('AIWAF_STORAGE_BACKEND');
+        }
+    }
 }

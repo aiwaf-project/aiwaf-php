@@ -12,19 +12,24 @@ class KeywordFallbackStore
 
     public function add(string $keyword, int $count = 1): void
     {
-        $keywords = $this->load();
-        if (!isset($keywords[$keyword])) {
-            $keywords[$keyword] = 0;
-        }
-        $keywords[$keyword] += $count;
-        $this->save($keywords);
+        // Locked from the read to the write, so a keyword another request adds meanwhile isn't lost.
+        AtomicFile::locked($this->storagePath, function () use ($keyword, $count): void {
+            $keywords = $this->load();
+            if (!isset($keywords[$keyword])) {
+                $keywords[$keyword] = 0;
+            }
+            $keywords[$keyword] += $count;
+            $this->save($keywords);
+        });
     }
 
     public function remove(string $keyword): void
     {
-        $keywords = $this->load();
-        unset($keywords[$keyword]);
-        $this->save($keywords);
+        AtomicFile::locked($this->storagePath, function () use ($keyword): void {
+            $keywords = $this->load();
+            unset($keywords[$keyword]);
+            $this->save($keywords);
+        });
     }
 
     public function all(): array
@@ -50,38 +55,11 @@ class KeywordFallbackStore
         return is_array($decoded) ? $decoded : [];
     }
 
+    /** Called with the lock held. */
     private function save(array $keywords): void
     {
-        $dir = dirname($this->storagePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0777, true);
-        }
-
-        $lockPath = $this->storagePath . '.lock';
-        $lock = fopen($lockPath, 'c');
-        if ($lock === false) {
-            throw new \RuntimeException('Unable to open keyword store lock file');
-        }
-
-        try {
-            if (!flock($lock, LOCK_EX)) {
-                throw new \RuntimeException('Unable to lock keyword store');
-            }
-
-            $tmp = $this->storagePath . '.' . uniqid('tmp_', true);
-            $written = file_put_contents($tmp, json_encode($keywords, JSON_PRETTY_PRINT));
-            if ($written === false) {
-                @unlink($tmp);
-                throw new \RuntimeException('Unable to write keyword store temp file');
-            }
-
-            if (!@rename($tmp, $this->storagePath)) {
-                @unlink($tmp);
-                throw new \RuntimeException('Unable to replace keyword store file');
-            }
-        } finally {
-            flock($lock, LOCK_UN);
-            fclose($lock);
+        if (!AtomicFile::write($this->storagePath, (string) json_encode($keywords, JSON_PRETTY_PRINT))) {
+            throw new \RuntimeException('Unable to write keyword store ' . $this->storagePath);
         }
     }
 }

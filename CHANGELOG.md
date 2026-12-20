@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-20
+
+**Retrain after upgrading.** The feature log now records each client's real burst count (see
+"Anomaly detection" below). A model trained on logs written before this release learned burst
+counts of 1, so retrain once enough new log lines have built up (`AIWAF_MIN_AI_LOGS`, 10,000 by
+default). Older model files still load and score until then.
 
 ### Anomaly detection & model parity
 
@@ -27,6 +32,10 @@
 
 ### Configuration & runtime hardening
 
+- **Settings from code:** `Config::useSettings(array)` sets AIWAF from a nested array shaped like
+  the config file, for hosts that keep settings elsewhere than in environment variables (a
+  WordPress plugin's options, say). It wins over the environment, `AIWAF_CONFIG_FILE` and
+  Laravel's config, and the `strict` and `monitor` profiles don't change a value given there.
 - **Redis URL and failure mode:** added `RedisConnection` with `AIWAF_REDIS_URL` (`rediss://`
   TLS support) and `AIWAF_RATE_CACHE_FAILURE_MODE` (`open`/`closed`) (`73c4235`).
 - **Regex engine failure handling:** added `RegexGuard` and `RegexFailure` so HTTP checks fail
@@ -48,6 +57,33 @@
   `AIWAF_INPUTS_FILE`) with `diagnose` conflict warnings, wired the new runtime options in
   `AIWAF.php` and `Config.php`, normalized HTTP header names in `HeaderValidation`, and added
   `tests/fixtures/settings_aliases.json`.
+
+### Fixes
+
+- **JSON bodies under other content types:** a POST, PUT, PATCH or DELETE body that starts like
+  JSON or XML is now inspected whatever its `Content-Type` (or none), since many apps decode it
+  regardless. Other bodies, such as images, are still left alone.
+- **Laravel Octane and Symfony worker runtimes:** the Laravel middleware and Symfony subscriber now
+  check the framework's request object rather than PHP's globals, which long-running workers don't
+  fill per request, and a block becomes a JSON response rather than `exit()`, which ended the
+  worker.
+- **File and CSV storage under concurrent requests:** each read-modify-write of the blocklist,
+  keywords, allowlist and country lists holds a lock throughout, so a change made at the same time
+  by another worker is no longer lost; CSV files are emptied only once the lock is held, so readers
+  never see them empty; a write that fails (a full disk) leaves the old file in place.
+- **`db` storage on MySQL:** tables use `VARCHAR` keys and the upserts use each database's own
+  syntax, so `AIWAF_STORAGE_DB_DSN` can point at MySQL/MariaDB as well as SQLite.
+- **Form timing:** timed per client and page (from the page the form was on, by `Referer`), so a
+  request in between no longer restarts the clock; only HTML form posts are timed, so JSON API
+  calls made just after loading a page are no longer refused.
+- **Bots:** link previews (Facebook, X, LinkedIn, WhatsApp, Telegram) and uptime monitors are
+  trusted on their user agent again. Google, Bing, Apple, Yandex and Baidu crawlers are let through
+  only when DNS confirms their address (`AIWAF_VERIFY_CRAWLERS`, on by default); one that only claims
+  to be a crawler is refused. `AIWAF_TRUST_LEGITIMATE_BOTS` skips the DNS check. A request refused
+  for its user agent alone is no longer added to the blocklist.
+- **Access log:** in the `combined` format, spaces, quotes and control characters in the method and
+  path are percent-encoded so a request can't forge the fields after them; in `csv`, values that a
+  spreadsheet would run as a formula start with an apostrophe.
 
 ### Phase 5: Reach & verification
 
@@ -102,13 +138,6 @@
   `AIWAF_METHOD_POLICY_ENABLED=false`, by naming `method_validation` in
   `AIWAF_DISABLE_MIDDLEWARES`, or by `#[AiwafExcept('method_validation')]`; an `AIWAF_MIDDLEWARES`
   or `#[AiwafOnly]` list that doesn't name it leaves it on, as before.
-
-## 1.3.0 — 2026-12-18
-
-**Retrain after upgrading.** The feature log now records each client's real burst count (see
-"Anomaly detection" below). A model trained on logs written before this release learned burst
-counts of 1, so retrain once enough new log lines have built up (`AIWAF_MIN_AI_LOGS`, 10,000 by
-default). Older model files still load and score until then.
 
 ### Anomaly detection
 

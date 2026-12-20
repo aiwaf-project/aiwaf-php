@@ -36,6 +36,27 @@ class TestFormTiming extends TestCase
         }
     }
 
+    public function testEachFormIsTimedFromItsOwnPage(): void
+    {
+        $dir = sys_get_temp_dir() . '/aiwaf-form-' . bin2hex(random_bytes(6));
+        $now = 100.0;
+        $policy = new FormTiming($dir, static function () use (&$now): float { return $now; });
+        try {
+            $this->assertSame('allow', $policy->evaluate('203.0.113.1', 'GET', '/contact', 1, 240));
+            $now = 110.0;
+            // Another page or an API call in between doesn't restart the contact form's clock.
+            $this->assertSame('allow', $policy->evaluate('203.0.113.1', 'GET', '/api/token', 1, 240));
+            $now = 110.2;
+            // The form posts to another path; its Referer names the page it was on.
+            $this->assertSame('allow', $policy->evaluate('203.0.113.1', 'POST', '/contact/send', 1, 240, '/contact'));
+            // A post from a page this client never loaded here isn't timed.
+            $this->assertSame('allow', $policy->evaluate('203.0.113.1', 'POST', '/other', 1, 240, '/other'));
+        } finally {
+            foreach (glob($dir . '/*.time') ?: [] as $file) @unlink($file);
+            @rmdir($dir);
+        }
+    }
+
     public function testLoginHasShorterThreshold(): void
     {
         $dir = sys_get_temp_dir() . '/aiwaf-form-' . bin2hex(random_bytes(6));

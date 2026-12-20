@@ -16,6 +16,9 @@ class Config
      * the cutoff the model learned from AIWAF_AI_CONTAMINATION, as the other AIWAF packages do.
      */
     public static $aiAnomalyThreshold = null;
+
+    /** @var array<string, mixed> Settings given in code with useSettings(). */
+    private static array $settings = [];
     /** @deprecated Paths are resolved by \AIWAF\Core\Paths; these name the in-repository defaults. */
     public const FEATURE_LOG = __DIR__ . '/../resources/request_features.csv';
 
@@ -23,6 +26,51 @@ class Config
     public const DYNAMIC_KEYWORDS_PATH = __DIR__ . '/../resources/dynamic_keywords.json';
     public const HEADER_MIN_SCORE = 3;
     public const REQUIRED_HEADERS = ['HTTP_USER_AGENT', 'HTTP_ACCEPT'];
+
+    /**
+     * Sets AIWAF's settings from code, for hosts that keep them elsewhere than in environment
+     * variables or a file (a WordPress plugin's options, say). The array is shaped like the
+     * config file, with sections as nested arrays:
+     *
+     *     Config::useSettings([
+     *         'profile' => 'strict',
+     *         'storage' => ['backend' => 'db', 'db_dsn' => 'sqlite:/var/lib/aiwaf/aiwaf.sqlite'],
+     *         'header_validation' => ['verify_crawlers' => true],
+     *     ]);
+     *
+     * A dotted key ('rate_limiting.max_requests' => 30) sets one value too. These win over the
+     * environment, AIWAF_CONFIG_FILE and Laravel's config/aiwaf.php, and a value set here is not
+     * changed by the profile's defaults. A list replaces the default list. Each call replaces the
+     * previous settings; useSettings([]) clears them.
+     *
+     * @param array<string, mixed> $settings
+     */
+    public static function useSettings(array $settings): void
+    {
+        self::$settings = $settings;
+    }
+
+    /**
+     * The settings given with useSettings(), as dotted paths to values.
+     *
+     * @return array<string, mixed>
+     */
+    private static function givenSettings(): array
+    {
+        $flat = [];
+        $walk = static function (string $prefix, array $values) use (&$walk, &$flat): void {
+            foreach ($values as $key => $value) {
+                $path = $prefix === '' ? (string) $key : $prefix . '.' . $key;
+                if (is_array($value) && $value !== [] && array_values($value) !== $value) {
+                    $walk($path, $value);
+                } else {
+                    $flat[$path] = $value;
+                }
+            }
+        };
+        $walk('', self::$settings);
+        return $flat;
+    }
 
     /**
      * The application's config('aiwaf') when running inside Laravel, otherwise [].
@@ -241,6 +289,23 @@ class Config
             }
         };
         $apply('', $laravel);
+        // Settings given in code, last: they win over everything above.
+        $given = self::givenSettings();
+        foreach ($given as $path => $value) {
+            $config->set($path, RuntimeConfig::coerce($path, $value));
+        }
+        // A variable set, or a value given in code, keeps the profile's defaults off that setting.
+        $chosen = static function (string $path, string ...$variables) use ($envSet, $given): bool {
+            if (array_key_exists($path, $given)) {
+                return true;
+            }
+            foreach ($variables as $name) {
+                if ($envSet($name)) {
+                    return true;
+                }
+            }
+            return false;
+        };
         // In every framework: under PHP-FPM the current folder is usually public/.
         self::anchorPaths($config, \AIWAF\Core\Paths::appRoot());
         $profile = strtolower(trim((string) $config->get('profile', 'balanced')));
@@ -249,22 +314,22 @@ class Config
         }
         $config->set('profile', $profile);
         if ($profile === 'strict') {
-            if (!$envSet('AIWAF_RATE_MAX_REQUESTS') && !$envSet('AIWAF_RATE_MAX')) {
+            if (!$chosen('rate_limiting.max_requests', 'AIWAF_RATE_MAX_REQUESTS', 'AIWAF_RATE_MAX')) {
                 $config->set('rate_limiting.max_requests', max(1, intdiv((int) $config->get('rate_limiting.max_requests', 20), 2)));
             }
-            if (!$envSet('AIWAF_RATE_FLOOD_THRESHOLD') && !$envSet('AIWAF_RATE_FLOOD')) {
+            if (!$chosen('rate_limiting.flood_threshold', 'AIWAF_RATE_FLOOD_THRESHOLD', 'AIWAF_RATE_FLOOD')) {
                 $config->set('rate_limiting.flood_threshold', max(2, intdiv((int) $config->get('rate_limiting.flood_threshold', 40), 2)));
             }
-            if (!$envSet('AIWAF_UUID_TAMPER_ENABLED')) $config->set('uuid_tamper.enabled', true);
-            if (!$envSet('AIWAF_HEADER_VALIDATION_ENABLED') && !$envSet('AIWAF_HEADER_VALIDATION')) $config->set('header_validation.enabled', true);
-            if (!$envSet('AIWAF_SQL_INJECTION_MODE')) $config->set('ip_keyword_block.sql_injection_mode', 'block');
-            if (!$envSet('AIWAF_INJECTION_RISK_MODE')) $config->set('injection_risk.mode', 'block');
+            if (!$chosen('uuid_tamper.enabled', 'AIWAF_UUID_TAMPER_ENABLED')) $config->set('uuid_tamper.enabled', true);
+            if (!$chosen('header_validation.enabled', 'AIWAF_HEADER_VALIDATION_ENABLED', 'AIWAF_HEADER_VALIDATION')) $config->set('header_validation.enabled', true);
+            if (!$chosen('ip_keyword_block.sql_injection_mode', 'AIWAF_SQL_INJECTION_MODE')) $config->set('ip_keyword_block.sql_injection_mode', 'block');
+            if (!$chosen('injection_risk.mode', 'AIWAF_INJECTION_RISK_MODE')) $config->set('injection_risk.mode', 'block');
         }
         if ($profile === 'monitor') {
-            if (!$envSet('AIWAF_SQL_INJECTION_MODE')) {
+            if (!$chosen('ip_keyword_block.sql_injection_mode', 'AIWAF_SQL_INJECTION_MODE')) {
                 $config->set('ip_keyword_block.sql_injection_mode', 'monitor');
             }
-            if (!$envSet('AIWAF_INJECTION_RISK_MODE')) {
+            if (!$chosen('injection_risk.mode', 'AIWAF_INJECTION_RISK_MODE')) {
                 $config->set('injection_risk.mode', 'log');
             }
         }

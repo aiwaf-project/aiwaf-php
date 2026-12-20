@@ -5,6 +5,7 @@ namespace AIWAF\Frameworks\Laravel;
 use Closure;
 use AIWAF\AIWAF;
 use AIWAF\Core\RouteAttributeResolver;
+use AIWAF\Frameworks\RequestGlobals;
 use Illuminate\Http\Request;
 
 class AiwafMiddleware
@@ -41,14 +42,28 @@ class AiwafMiddleware
             ];
         }
 
-        AIWAF::beginRequest(['start_time' => $start]);
-        AIWAF::protect($request->user() !== null, $routeMethods, $routeOptions);
+        // Checked against this request object, not PHP's globals, which Octane workers don't fill
+        // per request; a block becomes a response instead of exit(), which would end the worker.
+        $authenticated = $request->user() !== null;
+        $blocked = RequestGlobals::protect($request, static function (array $bodyOption) use ($start, $authenticated, $routeMethods, $routeOptions): void {
+            AIWAF::beginRequest(['start_time' => $start]);
+            AIWAF::protect($authenticated, $routeMethods, $routeOptions + $bodyOption);
+        });
+        if ($blocked !== null) {
+            $response = new \Illuminate\Http\JsonResponse($blocked[0], $blocked[1]);
+            RequestGlobals::with($request, static function () use ($blocked, $start): void {
+                AIWAF::recordResponse($blocked[1], microtime(true) - $start);
+            });
+            return $response;
+        }
 
         $response = $next($request);
         $status = is_object($response) && method_exists($response, 'getStatusCode')
             ? (int) $response->getStatusCode()
             : 200;
-        AIWAF::recordResponse($status, microtime(true) - $start);
+        RequestGlobals::with($request, static function () use ($status, $start): void {
+            AIWAF::recordResponse($status, microtime(true) - $start);
+        });
 
         return $response;
     }

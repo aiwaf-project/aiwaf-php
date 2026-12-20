@@ -5,6 +5,7 @@ namespace AIWAF\Frameworks\Symfony;
 use AIWAF\AIWAF;
 use AIWAF\Core\FormTiming;
 use AIWAF\Core\RouteAttributeResolver;
+use AIWAF\Frameworks\RequestGlobals;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
@@ -61,7 +62,14 @@ class AiwafSubscriber implements EventSubscriberInterface
         }
 
         $authenticated = $this->isAuthenticatedRequest($request);
-        AIWAF::protect($authenticated, $routeMethods, $routeOptions);
+        // Checked against this request object, not PHP's globals, which worker runtimes don't fill
+        // per request; a block becomes the response instead of exit(), which would end the worker.
+        $blocked = RequestGlobals::protect($request, static function (array $bodyOption) use ($authenticated, $routeMethods, $routeOptions): void {
+            AIWAF::protect($authenticated, $routeMethods, $routeOptions + $bodyOption);
+        });
+        if ($blocked !== null) {
+            $event->setResponse(new \Symfony\Component\HttpFoundation\JsonResponse($blocked[0], $blocked[1]));
+        }
     }
 
     /**
@@ -161,14 +169,16 @@ class AiwafSubscriber implements EventSubscriberInterface
         $content = $response->getContent();
         $bytes = is_string($content) ? strlen($content) : 0;
 
-        AIWAF::recordResponse(
-            (int) $response->getStatusCode(),
-            $elapsed,
-            null, // The IP protect() resolved, so responses are recorded under the client it checked.
-            (string) $request->getPathInfo(),
-            null,
-            $bytes
-        );
+        RequestGlobals::with($request, static function () use ($response, $elapsed, $request, $bytes): void {
+            AIWAF::recordResponse(
+                (int) $response->getStatusCode(),
+                $elapsed,
+                null, // The IP protect() resolved, so responses are recorded under the client it checked.
+                (string) $request->getPathInfo(),
+                null,
+                $bytes
+            );
+        });
     }
 
     public function isAuthenticatedRequest(Request $request): bool
