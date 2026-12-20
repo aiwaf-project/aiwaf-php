@@ -100,6 +100,52 @@ PHP);
         }
     }
 
+    public function testAuditTracesUploadedFileNamesAsRequestInput(): void
+    {
+        $dir = sys_get_temp_dir() . '/aiwaf_file_audit_' . bin2hex(random_bytes(5));
+        mkdir($dir, 0777, true);
+        file_put_contents($dir . '/UploadController.php', <<<'PHP'
+<?php
+class UploadController {
+    public function store() {
+        exec($_FILES['upload']['name']);
+    }
+}
+PHP);
+        try {
+            $report = InjectionAnalysis::analyzePath($dir, false);
+            $this->assertContains('command', array_column($report['findings'], 'sink'));
+            $this->assertStringContainsString('$_FILES', (string) ($report['findings'][0]['source'] ?? ''));
+        } finally {
+            $this->rrmdir($dir);
+        }
+    }
+
+    public function testServerSetUploadKeysAreNotRequestInput(): void
+    {
+        $dir = sys_get_temp_dir() . '/aiwaf_file_safe_' . bin2hex(random_bytes(5));
+        mkdir($dir, 0777, true);
+        file_put_contents($dir . '/UploadController.php', <<<'PHP'
+<?php
+class UploadController {
+    public function store() {
+        copy($_FILES['upload']['tmp_name'], '/srv/uploads/a.bin');
+        $data = file_get_contents($_FILES['upload']['tmp_name']);
+        $f = fopen($_FILES['batch']['tmp_name'][0], 'rb');
+        if ($_FILES['upload']['error'] === 0) {
+            mysqli_query($db, 'INSERT INTO uploads (size) VALUES (' . $_FILES['upload']['size'] . ')');
+        }
+    }
+}
+PHP);
+        try {
+            $report = InjectionAnalysis::analyzePath($dir, false);
+            $this->assertSame([], $report['findings']);
+        } finally {
+            $this->rrmdir($dir);
+        }
+    }
+
     public function testAnomalyBehaviorAndModelArtifactMetadata(): void
     {
         $history = [
@@ -124,7 +170,7 @@ PHP);
             $forest->fit([[5, 0, 0.1, 0, 1, 0], [6, 0, 0.1, 0, 1, 0], [50, 3, 0.2, 2, 10, 5]]);
             $forest->saveModel($modelFile);
             $raw = json_decode((string) file_get_contents($modelFile), true);
-            $this->assertSame('1.0', $raw['schema_version']);
+            $this->assertSame('2.0', $raw['schema_version']);
             $this->assertArrayHasKey('trees', $raw);
 
             $loaded = new IsolationForest();

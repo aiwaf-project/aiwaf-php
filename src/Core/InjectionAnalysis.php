@@ -797,7 +797,7 @@ final class ScopeAnalyzer
             return true;
         }
         if ($expr instanceof Node\Expr\Variable) {
-            return is_string($expr->name) && in_array($expr->name, ['_GET', '_POST', '_REQUEST', '_COOKIE'], true);
+            return is_string($expr->name) && in_array($expr->name, ['_GET', '_POST', '_REQUEST', '_COOKIE', '_FILES'], true);
         }
         if ($expr instanceof Node\Expr\ArrayDimFetch) {
             return true;
@@ -952,25 +952,25 @@ final class ScopeAnalyzer
 
         if ($expr instanceof Node\Expr\Variable && is_string($expr->name)) {
             $var = $expr->name;
-            if (in_array($var, ['_GET', '_POST', '_REQUEST', '_COOKIE'], true)) {
+            if (in_array($var, ['_GET', '_POST', '_REQUEST', '_COOKIE', '_FILES'], true)) {
                 $this->incomplete[] = ['code' => 'container_whole', 'detail' => '$' . $var];
                 return ['source' => '$' . $var, 'safe_for' => []];
             }
             return $this->taint[$var] ?? null;
         }
 
-        // $_GET['q'], $_POST['q'], $_REQUEST['q'], $_SERVER['HTTP_...']
+        // $_GET['q'], $_POST['q'], $_FILES['upload'], $_REQUEST['q'], $_SERVER['HTTP_...']
         if ($expr instanceof Node\Expr\ArrayDimFetch) {
             if ($expr->var instanceof Node\Expr\Variable && is_string($expr->var->name)) {
                 $arr = $expr->var->name;
-                if (in_array($arr, ['_GET', '_POST', '_REQUEST', '_COOKIE', '_SERVER'], true)) {
+                if (in_array($arr, ['_GET', '_POST', '_REQUEST', '_COOKIE', '_FILES', '_SERVER'], true)) {
                     if ($expr->dim instanceof Node\Scalar\String_) {
                         $key = $expr->dim->value;
                         if ($arr === '_SERVER' && strpos($key, 'HTTP_') !== 0 && $key !== 'QUERY_STRING') {
                             return null;
                         }
                         if ($arr !== '_SERVER' && $arr !== '_COOKIE') {
-                            $loc = $arr === '_GET' ? 'query' : ($arr === '_POST' ? 'body' : null);
+                            $loc = $arr === '_GET' ? 'query' : (in_array($arr, ['_POST', '_FILES'], true) ? 'body' : null);
                             $this->recordInputRead($key, $castKind ?? 'text', $loc);
                         }
                         return ['source' => '$' . $arr . "['" . $key . "']", 'safe_for' => []];
@@ -987,6 +987,15 @@ final class ScopeAnalyzer
                 }
                 $this->incomplete[] = ['code' => 'dynamic_key', 'detail' => '$request[]'];
                 return ['source' => '$request', 'safe_for' => []];
+            }
+            // PHP sets an upload's tmp_name, size and error itself; only name, type and full_path
+            // come from the client. Reading them still records the upload field.
+            if ($expr->dim instanceof Node\Scalar\String_
+                && in_array($expr->dim->value, ['tmp_name', 'size', 'error'], true)
+                && $expr->var instanceof Node\Expr\ArrayDimFetch
+                && $expr->var->var instanceof Node\Expr\Variable && $expr->var->var->name === '_FILES') {
+                $this->exprTaint($expr->var);
+                return null;
             }
             // Nested array access like $_POST['user']['role'] or $data['user']['role']
             $base = $this->exprTaint($expr->var);

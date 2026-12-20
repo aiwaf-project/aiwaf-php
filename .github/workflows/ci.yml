@@ -23,6 +23,9 @@ jobs:
           php-version: ${{ matrix.php }}
           coverage: none
           tools: composer:v2
+          # APCu (enabled on the command line) runs the model-cache APCu test; opcache is on for those tests too.
+          extensions: apcu, opcache
+          ini-values: apc.enable_cli=1
 
       - name: Validate composer
         run: composer validate --no-check-publish

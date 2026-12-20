@@ -51,7 +51,7 @@ class AiwafInitCommand extends Command
                 // Name where the path was set: config/aiwaf.php may take it from elsewhere.
                 $labels[$kind] = $path !== '' ? 'aiwaf.' . $key . ' (' . $env . ' by default)' : $env;
                 if ($path === '') {
-                    $path = trim((string) getenv($env));
+                    $path = trim((string) \AIWAF\Core\Env::get($env));
                 }
                 $paths[$kind] = $path !== '' ? self::manifestFile($path, $base) : null;
             }

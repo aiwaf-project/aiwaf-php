@@ -50,17 +50,17 @@ final class WebSocketGuard
         ?callable $logger = null
     ) {
         $this->mode = self::resolveMode($mode, $profile);
-        $envMaxBytes = getenv('AIWAF_PAYLOAD_MAX_BYTES');
+        $envMaxBytes = \AIWAF\Core\Env::get('AIWAF_PAYLOAD_MAX_BYTES');
         $resolvedMaxBytes = $maxBytes ?? ($envMaxBytes !== false && is_numeric($envMaxBytes) ? (int) $envMaxBytes : 65536);
         if ($resolvedMaxBytes < 1 || $resolvedMaxBytes > 1048576) {
             throw new \InvalidArgumentException('AIWAF_PAYLOAD_MAX_BYTES must be 1..1048576');
         }
         $this->maxBytes = $resolvedMaxBytes;
 
-        $originsRaw = $allowedOrigins !== null ? $allowedOrigins : (getenv(self::ORIGINS_SETTING) ?: '');
+        $originsRaw = $allowedOrigins !== null ? $allowedOrigins : (\AIWAF\Core\Env::get(self::ORIGINS_SETTING) ?: '');
         $this->allowedOrigins = self::parseOrigins($originsRaw);
 
-        $connRaw = $maxConnectionsPerIp !== null ? (string) $maxConnectionsPerIp : (getenv(self::CONNECTIONS_SETTING) ?: '');
+        $connRaw = $maxConnectionsPerIp !== null ? (string) $maxConnectionsPerIp : (\AIWAF\Core\Env::get(self::CONNECTIONS_SETTING) ?: '');
         $this->maxConnectionsPerIp = trim($connRaw) !== '' ? (int) $connRaw : 0;
         if ($this->maxConnectionsPerIp < 0) {
             throw new \InvalidArgumentException(self::CONNECTIONS_SETTING . ' must be 0 or more');
@@ -68,13 +68,13 @@ final class WebSocketGuard
 
         $this->authorize = $authorize;
 
-        $msgRaw = $maxMessages !== null ? (string) $maxMessages : (getenv(self::MESSAGES_SETTING) ?: '');
+        $msgRaw = $maxMessages !== null ? (string) $maxMessages : (\AIWAF\Core\Env::get(self::MESSAGES_SETTING) ?: '');
         $this->maxMessages = trim($msgRaw) !== '' ? (int) $msgRaw : 0;
         if ($this->maxMessages < 0) {
             throw new \InvalidArgumentException(self::MESSAGES_SETTING . ' must be 0 or more');
         }
 
-        $winRaw = $messageWindow !== null ? (string) $messageWindow : (getenv(self::WINDOW_SETTING) ?: '');
+        $winRaw = $messageWindow !== null ? (string) $messageWindow : (\AIWAF\Core\Env::get(self::WINDOW_SETTING) ?: '');
         $this->messageWindow = trim($winRaw) !== '' ? (float) $winRaw : 10.0;
         if ($this->messageWindow <= 0.0) {
             throw new \InvalidArgumentException(self::WINDOW_SETTING . ' must be more than 0');
@@ -108,13 +108,13 @@ final class WebSocketGuard
         if ($mode !== null && trim($mode) !== '') {
             $resolved = strtolower(trim($mode));
         } else {
-            $envMode = getenv('AIWAF_SQL_INJECTION_MODE');
+            $envMode = \AIWAF\Core\Env::get('AIWAF_SQL_INJECTION_MODE');
             if ($envMode !== false && trim($envMode) !== '') {
                 $resolved = strtolower(trim($envMode));
             } else {
                 $chosenProfile = $profile !== null && trim($profile) !== ''
                     ? strtolower(trim($profile))
-                    : strtolower(trim((string) (getenv('AIWAF_PROFILE') ?: 'balanced')));
+                    : strtolower(trim((string) (\AIWAF\Core\Env::get('AIWAF_PROFILE') ?: 'balanced')));
                 if (!in_array($chosenProfile, ['balanced', 'strict', 'monitor'], true)) {
                     throw new \InvalidArgumentException('AIWAF_PROFILE must be one of balanced, strict, monitor');
                 }

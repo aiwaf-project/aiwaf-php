@@ -27,14 +27,14 @@ final class InputRecorder
      */
     public static function destination(?string $value = null, ?string $override = null): ?string
     {
-        $raw = $value !== null ? trim($value) : trim((string) (getenv(self::ENVIRONMENT) ?: ''));
+        $raw = $value !== null ? trim($value) : trim((string) (\AIWAF\Core\Env::get(self::ENVIRONMENT) ?: ''));
         if ($raw === '' || self::isOff($raw)) {
             return null;
         }
         // A relative path is relative to the project root, as init reads it: under PHP-FPM the
         // current folder is usually public/, so it would otherwise be another file.
         if (self::isOn($raw)) {
-            $override = trim($override ?? (string) (getenv('AIWAF_RECORDED_INPUTS_PATH') ?: ''));
+            $override = trim($override ?? (string) (\AIWAF\Core\Env::get('AIWAF_RECORDED_INPUTS_PATH') ?: ''));
             return $override !== '' ? InputSources::fromProjectRoot($override) : Paths::resource(self::DEFAULT_FILE);
         }
         return InputSources::fromProjectRoot($raw);

@@ -30,7 +30,10 @@
     "autoload": {
         "psr-4": {
             "AIWAF\\": "src/"
-        }
+        },
+        "files": [
+            "src/Core/Env.php"
+        ]
     },
     "autoload-dev": {
       "psr-4": {

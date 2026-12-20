@@ -78,9 +78,60 @@ final class RuntimeConfig
         }
     }
 
-    public function loadFromEnvironment(): void
+    /**
+     * Reads the AIWAF_* environment variables. $fallback holds values to use where the process
+     * environment has none; by default, those Laravel's config kept from .env (see Env).
+     *
+     * @param array<string, string> $fallback
+     */
+    public function loadFromEnvironment(array $fallback = []): void
     {
-        $mappings = [
+        // Read once here rather than per variable through Env::get(): there are about a hundred.
+        $fallback = $fallback !== [] ? $fallback : \AIWAF\Config::laravelKeptEnvironment();
+        foreach (self::envMappings() as $env => $target) {
+            $raw = Env::process($env);
+            if ($raw === false) {
+                if (!isset($fallback[$env]) || !is_string($fallback[$env])) {
+                    continue;
+                }
+                $raw = $fallback[$env];
+            }
+            [$path, $type] = $target;
+            // An empty number, switch or JSON value means unset, wherever it came from:
+            // AIWAF_RATE_MAX_REQUESTS= is no limit of 0. An empty list still clears the list.
+            if (trim((string) $raw) === '' && !in_array($type, ['list', 'string'], true)) {
+                continue;
+            }
+
+            $this->set((string) $path, self::parseEnvValue((string) $raw, (string) $type));
+        }
+    }
+
+    /**
+     * A setting's value from a framework config, given as its environment variable would be: a
+     * string such as "off" or "60" becomes the bool or int that variable would give. Other values,
+     * and settings no variable sets, are returned as they are.
+     *
+     * @param mixed $value
+     * @return mixed
+     */
+    public static function coerce(string $path, $value)
+    {
+        if (!is_string($value)) {
+            return $value;
+        }
+        foreach (self::envMappings() as [$target, $type]) {
+            if ($target === $path) {
+                return $type === 'string' ? $value : self::parseEnvValue($value, (string) $type);
+            }
+        }
+        return $value;
+    }
+
+    /** @return array<string, array{0: string, 1: string}> Variable => [setting, type]. */
+    private static function envMappings(): array
+    {
+        return [
             'AIWAF_STORAGE_BACKEND' => ['storage.backend', 'string'],
             'AIWAF_PROFILE' => ['profile', 'string'],
             'AIWAF_PATH_RULES' => ['path_rules', 'json'],
@@ -107,6 +158,9 @@ final class RuntimeConfig
             'AIWAF_RATE_MANIFEST_LIMITS' => ['rate_limiting.manifest_limits', 'string'],
             'AIWAF_RATE_SOFT_BLOCK_BLOCKLIST' => ['rate_limiting.soft_block_blocklist', 'bool'],
             'AIWAF_EXEMPT_IPS' => ['rate_limiting.exempt_ips', 'list'],
+            'AIWAF_ALLOWED_PATH_KEYWORDS' => ['ip_keyword_block.allowed_path_keywords', 'list'],
+            'AIWAF_EXEMPT_KEYWORDS' => ['ip_keyword_block.exempt_keywords', 'list'],
+            'AIWAF_DYNAMIC_TOP_N' => ['ip_keyword_block.dynamic_top_n', 'int'],
             'AIWAF_RATE_LIMIT_DB_PATH' => ['rate_limiting.db_path', 'string'],
             'AIWAF_RATE_LIMIT_DB' => ['rate_limiting.db_path', 'string'],
             'AIWAF_RATE_LIMIT_REDIS_HOST' => ['rate_limiting.redis.host', 'string'],
@@ -140,6 +194,14 @@ final class RuntimeConfig
             'AIWAF_BLOCKLIST_PERMANENT_THRESHOLD' => ['blacklist.permanent_block_threshold', 'int'],
             'AIWAF_BLACKLIST_AUTO_UNBLOCK' => ['blacklist.auto_unblock_enabled', 'bool'],
             'AIWAF_BLOCKLIST_AUTO_UNBLOCK' => ['blacklist.auto_unblock_enabled', 'bool'],
+            'AIWAF_BLACKLIST_STORE_EXTENDED_INFO' => ['blacklist.store_extended_info', 'bool'],
+            'AIWAF_BLOCKLIST_STORE_EXTENDED_INFO' => ['blacklist.store_extended_info', 'bool'],
+            'AIWAF_BLACKLIST_MAX_HEADERS' => ['blacklist.max_headers', 'int'],
+            'AIWAF_BLOCKLIST_MAX_HEADERS' => ['blacklist.max_headers', 'int'],
+            'AIWAF_BLACKLIST_MAX_HEADER_VALUE_LENGTH' => ['blacklist.max_header_value_length', 'int'],
+            'AIWAF_BLOCKLIST_MAX_HEADER_VALUE_LENGTH' => ['blacklist.max_header_value_length', 'int'],
+            'AIWAF_BLACKLIST_REDACT_HEADERS' => ['blacklist.redact_headers', 'list'],
+            'AIWAF_BLOCKLIST_REDACT_HEADERS' => ['blacklist.redact_headers', 'list'],
             'AIWAF_REPUTATION_ENABLED' => ['blacklist.reputation_enabled', 'bool'],
             'AIWAF_WEBSOCKET_ALLOWED_ORIGINS' => ['websocket.allowed_origins', 'list'],
             'AIWAF_WEBSOCKET_MAX_CONNECTIONS_PER_IP' => ['websocket.max_connections_per_ip', 'int'],
@@ -148,6 +210,13 @@ final class RuntimeConfig
             'AIWAF_LOG_LEVEL' => ['logging.level', 'string'],
             'AIWAF_LOG_FILE' => ['logging.log_file', 'string'],
             'AIWAF_AI_ANOMALY_THRESHOLD' => ['ai_anomaly_threshold', 'float'],
+            'AIWAF_AI_N_ESTIMATORS' => ['ai_training.n_estimators', 'string'],
+            'AIWAF_AI_MAX_SAMPLES' => ['ai_training.max_samples', 'string'],
+            'AIWAF_AI_CONTAMINATION' => ['ai_training.contamination', 'string'],
+            'AIWAF_AI_MAX_FEATURES' => ['ai_training.max_features', 'string'],
+            'AIWAF_AI_BOOTSTRAP' => ['ai_training.bootstrap', 'bool'],
+            'AIWAF_AI_RANDOM_STATE' => ['ai_training.random_state', 'string'],
+            'AIWAF_ENABLE_IP_BLOCKING' => ['blacklist.ip_blocking_enabled', 'bool'],
             'AIWAF_MAX_BODY_BYTES' => ['security.max_body_bytes', 'int'],
             'AIWAF_SQL_INJECTION_MODE' => ['ip_keyword_block.sql_injection_mode', 'string'],
             'AIWAF_PAYLOAD_MAX_BYTES' => ['ip_keyword_block.payload_max_bytes', 'int'],
@@ -157,17 +226,6 @@ final class RuntimeConfig
             'AIWAF_LOG_BLOCKED' => ['security.log_blocked_requests', 'bool'],
             'AIWAF_LOG_SUSPICIOUS' => ['security.log_suspicious_requests', 'bool'],
         ];
-
-        foreach ($mappings as $env => $target) {
-            $raw = getenv($env);
-            if ($raw === false) {
-                continue;
-            }
-
-            [$path, $type] = $target;
-            $value = $this->parseEnvValue((string) $raw, (string) $type);
-            $this->set((string) $path, $value);
-        }
     }
 
     /**
@@ -271,7 +329,8 @@ final class RuntimeConfig
             'rate_limit_per_minute' => 60,
             'keyword_detection_threshold' => 5,
             'uuid_tamper_threshold' => 3,
-            'ai_anomaly_threshold' => 0.65,
+            // Null: the model's learned cutoff decides (see Config::$aiAnomalyThreshold).
+            'ai_anomaly_threshold' => null,
             'header_min_score' => 3,
             'required_headers' => ['HTTP_USER_AGENT', 'HTTP_ACCEPT'],
             'blocked_ips_path' => Paths::resource('blocked_ips.json'),
@@ -319,6 +378,12 @@ final class RuntimeConfig
                 'sql_injection_mode' => 'block',
                 'payload_max_bytes' => 65536,
                 'keyword_learning_enabled' => true,
+                // Words the app's own paths use: never learned, and not blocked on known routes.
+                'allowed_path_keywords' => [],
+                // Words never learned or blocked anywhere.
+                'exempt_keywords' => [],
+                // Most keywords one training run learns.
+                'dynamic_top_n' => 10,
                 'malicious_keywords' => [
                     '.php', 'xmlrpc', 'wp-', '.env', '.git', '.bak', 'shell', 'filemanager',
                 ],
@@ -365,6 +430,13 @@ final class RuntimeConfig
                 'auto_unblock_enabled' => true,
                 'cleanup_interval' => 3600,
                 'reputation_enabled' => true,
+                // false: requests are still refused, but no IP is added to the blocklist.
+                'ip_blocking_enabled' => true,
+                // Save the request's headers, query string and host with each block.
+                'store_extended_info' => false,
+                'max_headers' => 50,
+                'max_header_value_length' => 512,
+                'redact_headers' => ['Authorization', 'Cookie', 'Set-Cookie'],
             ],
             'exemptions' => [
                 'private_ips_exempted' => true,
@@ -393,7 +465,7 @@ final class RuntimeConfig
         ];
     }
 
-    private function parseEnvValue(string $value, string $type)
+    private static function parseEnvValue(string $value, string $type)
     {
         if ($type === 'json') {
             $decoded = json_decode($value, true);

@@ -56,7 +56,7 @@ final class InputSources
         foreach (self::SETTINGS as $kind => [$env]) {
             $path = trim((string) ($paths[$kind] ?? ''));
             if ($path === '') {
-                $path = trim((string) getenv($env));
+                $path = trim((string) \AIWAF\Core\Env::get($env));
             }
             $configured = $path !== '';
             if (!$configured && $kind === 'recorded') {

@@ -11,7 +11,11 @@ class Config
     public static $rateLimitPerMinute = 60;
     public static $keywordDetectionThreshold = 5;
     public static $uuidTamperThreshold = 3;
-    public static $aiAnomalyThreshold = 0.65;
+    /**
+     * A fixed anomaly score (0-1) above which a request counts as anomalous. Null (the default) uses
+     * the cutoff the model learned from AIWAF_AI_CONTAMINATION, as the other AIWAF packages do.
+     */
+    public static $aiAnomalyThreshold = null;
     /** @deprecated Paths are resolved by \AIWAF\Core\Paths; these name the in-repository defaults. */
     public const FEATURE_LOG = __DIR__ . '/../resources/request_features.csv';
 
@@ -38,14 +42,46 @@ class Config
         return is_array($values) ? self::withoutUnset($values) : [];
     }
 
-    /** Drop null and '' entries, so an unset env() in config/aiwaf.php keeps AIWAF's own default. */
+    /**
+     * The AIWAF_* variables Laravel's config/aiwaf.php kept (its `env` entry), or [] outside Laravel.
+     *
+     * @internal Read through \AIWAF\Core\Env::get().
+     * @return array<string, string>
+     */
+    public static function laravelKeptEnvironment(): array
+    {
+        $app = function_exists('config') ? self::laravelApp() : null;
+        if ($app === null) {
+            return [];
+        }
+        try {
+            $repository = $app->make('config');
+        } catch (\Throwable $e) {
+            return [];
+        }
+        if (!is_object($repository) || !method_exists($repository, 'get')) {
+            return [];
+        }
+        // Read each time (under a microsecond), so config()->set() at runtime is seen at once.
+        $kept = $repository->get('aiwaf.env');
+        return is_array($kept) ? $kept : [];
+    }
+
+    /**
+     * Drop null and '' entries, and sections left empty by that, so an unset env() in config/aiwaf.php
+     * keeps AIWAF's own default.
+     */
     private static function withoutUnset(array $values): array
     {
         foreach ($values as $key => $value) {
             if ($value === null || $value === '') {
                 unset($values[$key]);
             } elseif (is_array($value) && array_values($value) !== $value) {
+                // A section with nothing set is dropped too: as [] it would replace AIWAF's defaults.
                 $values[$key] = self::withoutUnset($value);
+                if ($values[$key] === []) {
+                    unset($values[$key]);
+                }
             }
         }
         return $values;
@@ -54,8 +90,10 @@ class Config
     /**
      * The Laravel (or Lumen) application's base path, or null outside one. Any container with a
      * basePath(), as `aiwaf:init` uses, so both resolve relative paths the same way.
+     *
+     * @internal
      */
-    private static function laravelBasePath(): ?string
+    public static function laravelBasePath(): ?string
     {
         $app = self::laravelApp();
         $base = $app !== null ? rtrim((string) $app->basePath(), '/\\') : '';
@@ -94,14 +132,20 @@ class Config
         $base = rtrim($base, '/\\');
         // Storage too: under PHP-FPM a relative data folder would otherwise land in public/, apart
         // from the one Artisan commands use (and served to anyone).
-        $keys = ['manifest_path', 'storage.data_dir', 'storage.db_path', 'rate_limiting.db_path'];
+        // The access log folder too: in public/ it would be served to anyone.
+        $keys = ['manifest_path', 'storage.data_dir', 'storage.db_path', 'rate_limiting.db_path',
+            'logging_middleware.log_dir'];
         // storage.file_path's default is a marker for "no unified file", not a file.
         $file = $config->get('storage.file_path');
         if (is_string($file) && $file !== 'aiwaf_data.json') {
             $keys[] = 'storage.file_path';
         }
+        // Files AIWAF only reads keep PathManifest::resolvePath()'s fallback: the current folder,
+        // when only it has the file (a source checkout used from another project).
+        $readOnly = ['manifest_path' => true];
         foreach (\AIWAF\Core\InputSources::SETTINGS as [, $key]) {
             $keys[] = $key;
+            $readOnly[$key] = true;
         }
         // AIWAF_RECORD_INPUTS is on, off or a file; only a file is a path.
         $record = $config->get(\AIWAF\Core\InputRecorder::CONFIG_KEY);
@@ -114,6 +158,9 @@ class Config
                 $path = \AIWAF\Core\PathManifest::DEFAULT_MANIFEST_PATH;
             }
             if (is_string($path) && $path !== '' && $path !== ':memory:' && !\AIWAF\Core\PathManifest::isAbsolutePath($path)) {
+                if (isset($readOnly[$key]) && !is_file($base . '/' . $path) && is_file($path)) {
+                    continue;
+                }
                 $config->set($key, $base . '/' . $path);
             }
         }
@@ -121,16 +168,27 @@ class Config
 
     public static function toRuntimeConfig(): RuntimeConfig
     {
-        $hasEnvStorage = getenv('AIWAF_STORAGE_BACKEND') !== false
-            || isset($_ENV['AIWAF_STORAGE_BACKEND'])
-            || isset($_SERVER['AIWAF_STORAGE_BACKEND']);
+        $laravel = self::laravelConfig();
+        // The AIWAF_* values Laravel's config kept from .env: after config:cache, .env isn't loaded,
+        // so they stand in for variables the process environment doesn't have.
+        // Unfiltered, as Env::get() reads them: an empty value is a value.
+        $laravelEnv = self::laravelKeptEnvironment();
+        unset($laravel['env']);
+        $envSet = static function (string $name) use ($laravelEnv): bool {
+            // Set and not empty, as the settings list reads it.
+            $value = \AIWAF\Core\Env::process($name);
+            if ($value === false) {
+                $value = $laravelEnv[$name] ?? false;
+            }
+            return is_string($value) && trim($value) !== '';
+        };
+        $hasEnvStorage = $envSet('AIWAF_STORAGE_BACKEND');
         $overrides = [
             'exempt_paths' => self::$exemptPaths,
             'known_paths' => self::$knownPaths,
             'rate_limit_per_minute' => self::$rateLimitPerMinute,
             'keyword_detection_threshold' => self::$keywordDetectionThreshold,
             'uuid_tamper_threshold' => self::$uuidTamperThreshold,
-            'ai_anomaly_threshold' => self::$aiAnomalyThreshold,
             'blocked_ips_path' => \AIWAF\Core\Paths::resource('blocked_ips.json'),
             'keyword_store_path' => \AIWAF\Core\Paths::resource('dynamic_keywords.json'),
             'header_min_score' => self::HEADER_MIN_SCORE,
@@ -139,46 +197,52 @@ class Config
         if (!$hasEnvStorage) {
             $overrides['storage'] = ['backend' => 'file'];
         }
-        $config = new RuntimeConfig(
-            $overrides,
-            null,
-            true
-        );
-        foreach (self::laravelConfig() as $key => $value) {
-            // Laravel's config/aiwaf.php (merged by AiwafServiceProvider). Lists replace the default
-            // rather than merging by index.
-            if (is_array($value) && $value !== [] && array_values($value) !== $value) {
-                $config->update([$key => $value]);
-            } else {
-                $config->set((string) $key, $value);
+        // Set in code, it wins; left null, AIWAF_AI_ANOMALY_THRESHOLD (or nothing: the learned cutoff) decides.
+        if (self::$aiAnomalyThreshold !== null) {
+            $overrides['ai_anomaly_threshold'] = self::$aiAnomalyThreshold;
+        }
+        // As new RuntimeConfig($overrides, null, true), with Laravel's kept values as a fallback.
+        $config = new RuntimeConfig();
+        $config->loadFromEnvironment($laravelEnv);
+        $config->update($overrides);
+        // Laravel's config/aiwaf.php (merged by AiwafServiceProvider), set value by value. Lists,
+        // nested ones too, replace the default rather than merging by index.
+        $apply = static function (string $prefix, array $values) use (&$apply, $config): void {
+            foreach ($values as $key => $value) {
+                $path = $prefix === '' ? (string) $key : $prefix . '.' . $key;
+                if (is_array($value) && $value !== [] && array_values($value) !== $value) {
+                    $apply($path, $value);
+                } else {
+                    // As its variable would give it: env() leaves "off" or "60" a string.
+                    $config->set($path, RuntimeConfig::coerce($path, $value));
+                }
             }
-        }
-        $base = self::laravelBasePath();
-        if ($base !== null) {
-            self::anchorPaths($config, $base);
-        }
+        };
+        $apply('', $laravel);
+        // In every framework: under PHP-FPM the current folder is usually public/.
+        self::anchorPaths($config, \AIWAF\Core\Paths::appRoot());
         $profile = strtolower(trim((string) $config->get('profile', 'balanced')));
         if ($profile === '') {
             $profile = 'balanced';
         }
         $config->set('profile', $profile);
         if ($profile === 'strict') {
-            if (getenv('AIWAF_RATE_MAX_REQUESTS') === false) {
+            if (!$envSet('AIWAF_RATE_MAX_REQUESTS')) {
                 $config->set('rate_limiting.max_requests', max(1, intdiv((int) $config->get('rate_limiting.max_requests', 20), 2)));
             }
-            if (getenv('AIWAF_RATE_FLOOD_THRESHOLD') === false) {
+            if (!$envSet('AIWAF_RATE_FLOOD_THRESHOLD')) {
                 $config->set('rate_limiting.flood_threshold', max(2, intdiv((int) $config->get('rate_limiting.flood_threshold', 40), 2)));
             }
-            if (getenv('AIWAF_UUID_TAMPER_ENABLED') === false) $config->set('uuid_tamper.enabled', true);
-            if (getenv('AIWAF_HEADER_VALIDATION_ENABLED') === false) $config->set('header_validation.enabled', true);
-            if (getenv('AIWAF_SQL_INJECTION_MODE') === false) $config->set('ip_keyword_block.sql_injection_mode', 'block');
-            if (getenv('AIWAF_INJECTION_RISK_MODE') === false) $config->set('injection_risk.mode', 'block');
+            if (!$envSet('AIWAF_UUID_TAMPER_ENABLED')) $config->set('uuid_tamper.enabled', true);
+            if (!$envSet('AIWAF_HEADER_VALIDATION_ENABLED')) $config->set('header_validation.enabled', true);
+            if (!$envSet('AIWAF_SQL_INJECTION_MODE')) $config->set('ip_keyword_block.sql_injection_mode', 'block');
+            if (!$envSet('AIWAF_INJECTION_RISK_MODE')) $config->set('injection_risk.mode', 'block');
         }
         if ($profile === 'monitor') {
-            if (getenv('AIWAF_SQL_INJECTION_MODE') === false) {
+            if (!$envSet('AIWAF_SQL_INJECTION_MODE')) {
                 $config->set('ip_keyword_block.sql_injection_mode', 'monitor');
             }
-            if (getenv('AIWAF_INJECTION_RISK_MODE') === false) {
+            if (!$envSet('AIWAF_INJECTION_RISK_MODE')) {
                 $config->set('injection_risk.mode', 'log');
             }
         }

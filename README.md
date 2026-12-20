@@ -78,6 +78,8 @@ The manifest also gives each route a suggested rate limit. These only tighten th
 
 Runtime artifacts are stored in `aiwaf_data/` at your project root when installed via Composer (outside read-only `vendor/` deployments), or `resources/` inside a source checkout. Move them with `AIWAF_RESOURCE_DIR`. `AIWAF_DATA_DIR` is a separate setting: it holds the CSV policy files (`csv` storage backend, path exemptions), not these runtime artifacts. Keep runtime artifacts out of version control.
 
+Relative file and folder settings (`AIWAF_RESOURCE_DIR`, `AIWAF_DATA_DIR`, `AIWAF_FEATURE_LOG`, `AIWAF_ACCESS_LOG`, `AIWAF_REQUEST_HISTORY_FILE`, `AIWAF_MODEL_PATH`, `AIWAF_LOGGING_MIDDLEWARE_DIR`, `AIWAF_STORAGE_FILE_PATH`, `AIWAF_STORAGE_DB_PATH`, `AIWAF_RATE_LIMIT_DB_PATH`) are resolved against the app's root, not the folder PHP runs in: the Laravel base path, else the folder holding `vendor/`. Under PHP-FPM the current folder is usually `public/`, where these files could be downloaded. When a WordPress plugin bundles AIWAF, the root is the folder above WordPress, since the plugin folder is served; if WordPress itself sits deeper in the web root, set `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside it.
+
 ## Profiles
 
 `AIWAF_PROFILE` sets coherent defaults with a single setting (`RuntimeConfig` or environment). Explicit configuration settings always override the profile default.
@@ -264,7 +266,7 @@ $wsApp = new RatchetComponentWrapper($yourRatchetComponent, $guard);
 
 `composer.json` registers `AIWAF\Frameworks\Laravel\AiwafServiceProvider` for Laravel package auto-discovery (`config/app.php` registration is optional). It provides:
 - Middleware alias `'aiwaf'` (`AIWAF\Frameworks\Laravel\AiwafMiddleware`), passing authenticated user state, route methods, PHP 8 route attributes, and post-response timing/status directly into `AIWAF::beginRequest()` -> `protect()` -> `recordResponse()`.
-- Publishable config (`php artisan vendor:publish --tag=aiwaf-config` -> `config/aiwaf.php`).
+- Publishable config (`php artisan vendor:publish --tag=aiwaf-config` -> `config/aiwaf.php`). Its `ip_keyword_block` section reads `AIWAF_IP_KEYWORD_BLOCK_ENABLED`, `AIWAF_KEYWORD_LEARNING_ENABLED`, `AIWAF_ALLOWED_PATH_KEYWORDS`, `AIWAF_EXEMPT_KEYWORDS` and `AIWAF_DYNAMIC_TOP_N`, so they still apply after `config:cache`; you can also list words there directly, e.g. `'allowed_path_keywords' => ['hackathon']`. The config also keeps every other `AIWAF_*` variable, and `DO_NOT_TRACK`, from the environment and `.env`, so settings it doesn't list (training's `AIWAF_ACCESS_LOG`, trusted proxies, the resource folder and so on) still apply after `config:cache`. A variable set in the real environment still wins. Values given as strings, such as `off` or `60`, are read the way their environment variables are. Relative file and folder settings are relative to the app's base path, never `public/` (see the runtime artifacts section).
 - Blade directive `@aiwafHoneypot` rendering `AIWAF\HoneypotChecker::renderField()`.
 - Artisan commands: `aiwaf:init` (`--check` verifies the deployed policy in CI), `aiwaf:audit`, `aiwaf:diagnose`, `aiwaf:train`.
 
@@ -280,10 +282,11 @@ Enable `\AIWAF\Frameworks\Symfony\AiwafBundle::class` in `config/bundles.php`:
 - `AiwafSubscriber` hooks `KernelEvents::REQUEST` at priority `7` (after routing priority `32` and the Symfony Security firewall priority `8`, so controller attributes and authenticated tokens/sessions are resolved) and `KernelEvents::RESPONSE` at priority `-1024` (recording response status and latency).
 - Registers Console commands `aiwaf:audit` and `aiwaf:diagnose`.
 - Exposes `{{ aiwaf_honeypot() }}` via `AIWAF\Frameworks\Symfony\Twig\AiwafTwigExtension`.
+- `AIWAF_*` settings can go in `.env`: AIWAF reads `$_ENV` and `$_SERVER`, where Symfony's Dotenv puts them, as well as the process environment, which wins when both are set.
 
 ### WordPress
 
-Hook AIWAF into WordPress `init` (respecting `is_user_logged_in()`, `aiwaf_route_options`, and `aiwaf_is_exempt_request` filters) and `shutdown`:
+Hook AIWAF into WordPress `init` (respecting `is_user_logged_in()`, `aiwaf_route_options`, and `aiwaf_is_exempt_request` filters) and `shutdown`. When a plugin bundles AIWAF in its own `vendor/`, AIWAF keeps its files in `aiwaf_data/` above the WordPress folder, not in the plugin folder, which is served; that folder must be writable by PHP, or set `AIWAF_RESOURCE_DIR` and `AIWAF_DATA_DIR` to absolute paths outside the web root:
 
 ```php
 use AIWAF\Frameworks\WordPress\AiwafWordPressAdapter;
@@ -411,7 +414,9 @@ Both `AIWAF::detectAndTrain()` and runtime `Logger::logRequest()` / `AIWAF\Core\
 5. `burst_count` — rolling 10-second per-IP request burst count (from `RequestHistory`)
 6. `total_404` — rolling window 404 count per IP
 
-Before blocking on `IsolationForest` score thresholds (`ai_anomaly_threshold`), AIWAF verifies both `AIWAF_MIN_AI_LOGS` (`10000`) historical feature lines and `Anomaly::analyzeRecentBehavior()` over the IP's rolling window (`RequestHistory`) so isolated normal bursts or legitimate 404s do not falsely block traffic.
+Before blocking on an `IsolationForest` anomaly (the model's learned cutoff, or `ai_anomaly_threshold` when set), AIWAF verifies both `AIWAF_MIN_AI_LOGS` (`10000`) historical feature lines and `Anomaly::analyzeRecentBehavior()` over the IP's rolling window (`RequestHistory`) so isolated normal bursts or legitimate 404s do not falsely block traffic. Each IP's rolling window is kept in a small file of its own (in an `aiwaf-history-<user id>` folder in the system temp folder that only the PHP user can change, unless `AIWAF_REQUEST_HISTORY_FILE` names another place), so its cost doesn't grow with the number of clients; files of IPs that stop sending requests are removed once per window. Once the feature log has the 10,000 lines the request-time AI check needs, AIWAF remembers that until the log is rotated or truncated, instead of counting it on every request.
+
+PHP's `IsolationForest::fit()` uses a PHP translation of the AIWAF Rust forest algorithm: sampled rows and feature subsets, variance-gain split selection, depth limits, leaf-size path correction, and contamination offsets. Models remain PHP JSON files; older PHP model files still load, and new model files also carry the trees in the earlier format, so an older aiwaf-php version (during a rolling deploy or rollback) can still score with them, without the leaf-size correction. A model that can't be loaded or doesn't match the request's six features is skipped (logged once per process); it never fails the request. The model is saved as compact JSON and decoded once, not on every request: AIWAF keeps the decoded model in the worker process, in a compiled PHP file that opcache holds in shared memory (when opcache is on), or in APCu. Compiled files go in an `aiwaf-compiled-<user id>` folder in the system temp folder, one per user, so training and the web server can run as different users. Training writes the compiled file when it saves the model, so the first request after training is fast too when both run as the same user, and a retrained model is picked up as soon as it is written. Because the compiled file runs as PHP, AIWAF only uses it when it and its folder (mode 0700) belong to the user PHP runs as, no other user can write them, and the temp folder is sticky (like `/tmp`) or closed to other users; otherwise it logs a warning once and uses APCu or the JSON. Set `AIWAF_MODEL_CACHE=off` to decode on every request. A fixed PHP seed repeats PHP training results, but PHP's random-number generator does not produce Rust's identical tree sequence.
 
 Supported training log sources (`AIWAF_ACCESS_LOG`):
 - Combined/common `.log`, rotated `.log.1`, gzipped `.log.gz`
@@ -420,7 +425,7 @@ Supported training log sources (`AIWAF_ACCESS_LOG`):
 ## Telemetry
 
 - **Local diagnostics (`AIWAF\Core\Telemetry`)**: Tracks per-request rule counts (`getRuntimeRuleCounts()`), trainer metrics (`getLastTrainingTelemetry()`), configuration warnings (`warnings()`), and system health (`diagnose()`).
-- **Opt-in reporting (`AIWAF\Core\TelemetryHook`)**: Off by default (`false` unless `AIWAF_TELEMETRY_ENABLED=true` or consent is saved with `bin/aiwaf telemetry on`, stored as `telemetry.json` in the runtime folder). Runtime rule counts are saved locally and sent only when you run `bin/aiwaf telemetry flush`; `init` stage counts are sent when `init` finishes. When opted in and configured with `AIWAF_TELEMETRY_ENDPOINT`, transmits privacy-reduced fixed rule counters and `init` stage counts (route count, incomplete route count, reason codes) with no client IPs, paths, headers, or request payloads.
+- **Opt-in reporting (`AIWAF\Core\TelemetryHook`)**: Off by default (`false` unless `AIWAF_TELEMETRY_ENABLED=true` or consent is saved with `bin/aiwaf telemetry on`, stored as `telemetry.json` in the runtime folder). `DO_NOT_TRACK=1` or `AIWAF_TELEMETRY=off` always turns it off. Monitor mode counts what it would have blocked, under the `monitor` mode. Runtime rule counts are saved locally and sent only when you run `bin/aiwaf telemetry flush`; `init` stage counts are sent when `init` finishes. When opted in and configured with `AIWAF_TELEMETRY_ENDPOINT`, transmits privacy-reduced fixed rule counters and `init` stage counts (route count, incomplete route count, reason codes) with no client IPs, paths, headers, or request payloads.
 
 ## Configuration Reference
 
@@ -440,6 +445,8 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_MAX_BODY_BYTES` | `security.max_body_bytes` (HTTP 413 limit) | `1048576` |
 | `AIWAF_SQL_INJECTION_MODE` | `ip_keyword_block.sql_injection_mode` (`block` \| `monitor` \| `off`) | `block` |
 | `AIWAF_PAYLOAD_MAX_BYTES` | `ip_keyword_block.payload_max_bytes` | `65536` |
+| `AIWAF_ALLOWED_PATH_KEYWORDS` | `ip_keyword_block.allowed_path_keywords`: comma-separated words your paths use. They are never learned as attack keywords and aren't treated as suspicious in unknown paths. Words from your route manifest and known paths count automatically | `[]` |
+| `AIWAF_EXEMPT_KEYWORDS` | `ip_keyword_block.exempt_keywords`: comma-separated words never learned or blocked anywhere | `[]` |
 | `AIWAF_INJECTION_RISK_MODE` | `injection_risk.mode` (`block` \| `log` \| `off`) | `block` |
 | `AIWAF_PATH_MANIFEST` | `manifest_path` | `.aiwaf/paths.json` |
 | `AIWAF_ROUTE_SCHEMA_MODE` | `route_schema.mode` (`monitor` \| `enforce` \| `off`) | `monitor` |
@@ -458,12 +465,20 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_HONEYPOT_MIN_FORM_TIME` / `_MAX_PAGE_TIME` | Form timing bounds (seconds) | `1.0` / `240.0` |
 | `AIWAF_UUID_TAMPER_ENABLED` / `_SCORE_BLOCK_THRESHOLD` | UUID validation & rolling 404 score threshold | `true` / `5` |
 | `AIWAF_GEO_BLOCK_ENABLED` / `_ALLOW_COUNTRIES` / `_BLOCK_COUNTRIES` | GeoIP country enforcement | `false` / `[]` / `[]` |
-| `AIWAF_AI_ANOMALY_ENABLED` / `AIWAF_AI_ANOMALY_THRESHOLD` / `AIWAF_DISABLE_AI` | Isolation Forest gating | `true` / `0.6` / `false` |
+| `AIWAF_AI_ANOMALY_ENABLED` / `AIWAF_DISABLE_AI` | Isolation Forest gating | `true` / `false` |
+| `AIWAF_AI_ANOMALY_THRESHOLD` | A fixed anomaly score (0–1) above which a request counts as anomalous. Unset, the cutoff the model learned from `AIWAF_AI_CONTAMINATION` decides, as in the other AIWAF packages; models trained before 1.3.0 use 0.65 | unset |
+| `AIWAF_AI_N_ESTIMATORS` / `_MAX_SAMPLES` / `_CONTAMINATION` / `_MAX_FEATURES` / `_BOOTSTRAP` / `_RANDOM_STATE` | Isolation forest training: trees, rows per tree (`auto` = up to 256, a count, or a fraction), the share of training traffic treated as unusual (`auto` or up to 0.5), features per tree, sampling with replacement, seed. An invalid value is logged and its default used | `100` / `auto` / `0.05` / `1.0` / `false` / `42` |
+| `AIWAF_DYNAMIC_TOP_N` | Most keywords one training run learns | `10` |
+| `AIWAF_BLOCKLIST_STORE_EXTENDED_INFO` | Save the request's headers, query string and host with each block (`AIWAF_BLACKLIST_*` names work too) | `false` |
+| `AIWAF_BLOCKLIST_MAX_HEADERS` / `_MAX_HEADER_VALUE_LENGTH` / `_REDACT_HEADERS` | Limits for saved headers. Headers and query values whose names look like credentials (`Authorization`, `Cookie`, or names containing `token`, `key`, `secret`, `password`, `session`, `jwt`, ...) are always saved as `[redacted]`; `_REDACT_HEADERS` adds more. The Python package redacts only the three default headers | `50` / `512` / `Authorization,Cookie,Set-Cookie` |
+| `AIWAF_ENABLE_IP_BLOCKING` | Whether IPs are added to the blocklist, by request checks and by training (exempt IPs never are). With `false`, matching requests are still refused, as in the Python package | `true` |
 | `AIWAF_LOGGING_MIDDLEWARE_ENABLED` / `_DIR` / `_FORMAT` | Access logger settings (`combined` \| `json` \| `csv`) | `true` / `aiwaf_logs` / `combined` |
 | `AIWAF_WEBSOCKET_ALLOWED_ORIGINS` / `_MAX_CONNECTIONS_PER_IP` / `_MAX_MESSAGES` / `_MESSAGE_WINDOW_SECONDS` | WebSocket handshake & rate policy | `""` / `0` / `0` / `10.0` |
 | `AIWAF_RECORD_INPUTS` | Opt-in live input field JSONL recording | off |
+| `AIWAF_MODEL_CACHE` | How the decoded anomaly model is kept between requests (`auto` \| `apcu` \| `off`) | `auto` |
 | `AIWAF_ACCESS_LOG` / `AIWAF_MIN_TRAIN_LOGS` / `AIWAF_MIN_AI_LOGS` / `AIWAF_FORCE_AI_TRAINING` | Offline training configuration | `""` / `50` / `10000` / `false` |
 | `AIWAF_TELEMETRY_ENABLED` / `AIWAF_TELEMETRY_ENDPOINT` | Opt-in remote rule/init telemetry | `false` / `""` |
+| `DO_NOT_TRACK` / `AIWAF_TELEMETRY` | `DO_NOT_TRACK=1` or `AIWAF_TELEMETRY=off` turns telemetry off even after consent was saved, as in the other AIWAF packages; `AIWAF_TELEMETRY=on` turns it on | unset |
 
 ## Repository Layout
 

@@ -11,8 +11,8 @@ use PhpParser\ParserFactory;
  * It follows what Laravel does at runtime: the API prefix from bootstrap/app.php (`apiPrefix`,
  * default "api") or from a RouteServiceProvider, group prefixes and controllers
  * (`Route::prefix(...)->group(...)`, `Route::group(['prefix' => ...], ...)`), chained routes
- * (`Route::middleware(...)->get(...)`), `match`, `any`, `view`, `redirect`, `resource` and
- * `apiResource`, and route files loaded from other route files or groups. A file loaded that way
+ * (`Route::middleware(...)->get(...)`), `match`, `any`, `view`, `redirect`, resource and singleton
+ * resource routes, and route files loaded from other route files or groups. A file loaded that way
  * is read only with the prefix it is loaded under, so its routes don't also appear unprefixed.
  */
 final class LaravelRoutes
@@ -278,7 +278,8 @@ final class LaravelRoutes
         // don't change its path, so the route is the last verb in the chain.
         $routeIndex = null;
         foreach ($chain as $i => [$name]) {
-            if (in_array($name, array_merge(self::VERBS, ['any', 'match', 'view', 'redirect', 'permanentredirect', 'resource', 'apiresource', 'group']), true)) {
+            if (in_array($name, array_merge(self::VERBS, ['any', 'match', 'view', 'redirect', 'permanentredirect',
+                'resource', 'apiresource', 'singleton', 'apisingleton', 'group']), true)) {
                 $routeIndex = $i;
                 break;
             }
@@ -327,6 +328,35 @@ final class LaravelRoutes
                 }
             }
             $this->addResource($args, $local, $file, $name === 'resource', $only, $except);
+            return;
+        }
+
+        if ($name === 'singleton' || $name === 'apisingleton') {
+            $only = $except = null;
+            $creatable = $destroyable = false;
+            $options = $args[2]->value ?? null;
+            if ($options instanceof Node\Expr\Array_) {
+                foreach ($options->items as $item) {
+                    if ($item === null || $item->key === null) continue;
+                    $key = $this->string($item->key, $file);
+                    if ($key === 'creatable') $creatable = true;
+                    if ($key === 'destroyable') $destroyable = true;
+                    if ($key === 'only') $only = $this->stringList($item->value, $file);
+                    if ($key === 'except') $except = $this->stringList($item->value, $file);
+                }
+            }
+            foreach (array_slice($chain, $routeIndex + 1) as [$after, $afterArgs]) {
+                if ($after === 'creatable') $creatable = true;
+                if ($after === 'destroyable') $destroyable = true;
+                if ($after === 'only' || $after === 'except') {
+                    $list = [];
+                    foreach ($afterArgs as $arg) $list = array_merge($list, $this->stringList($arg->value, $file));
+                    if ($after === 'only') $only = $list;
+                    else $except = $list;
+                }
+            }
+            $this->addSingleton($args, $local, $file, $name === 'apisingleton',
+                $creatable, $destroyable, $only, $except);
             return;
         }
 
@@ -382,6 +412,38 @@ final class LaravelRoutes
             if (($only !== null && !in_array($action, $only, true)) || ($except !== null && in_array($action, $except, true))) {
                 continue;
             }
+            $this->add($path, $methods, $controller !== '' ? $controller . '::' . $action : '', $context['host']);
+        }
+    }
+
+    private function addSingleton(array $args, array $context, string $file, bool $api,
+        bool $creatable, bool $destroyable, ?array $only, ?array $except): void
+    {
+        $name = $this->string($args[0]->value ?? null, $file);
+        if ($name === null || $name === '') return;
+        $controller = $this->className($args[1]->value ?? null);
+        $segments = explode('.', trim($name, '/'));
+        $last = (string) array_pop($segments);
+        $base = rtrim($context['prefix'], '/');
+        foreach ($segments as $parent) $base .= '/' . $parent . '/{' . self::parameter($parent) . '}';
+        $base .= '/' . $last;
+        $actions = [
+            'show' => [$base, ['GET']],
+            'edit' => [$base . '/edit', ['GET']],
+            'update' => [$base, ['PUT', 'PATCH']],
+        ];
+        if ($creatable) {
+            $actions['create'] = [$base . '/create', ['GET']];
+            $actions['store'] = [$base, ['POST']];
+            $actions['destroy'] = [$base, ['DELETE']];
+        } elseif ($destroyable) {
+            $actions['destroy'] = [$base, ['DELETE']];
+        }
+        // API singletons never have the browser-only create and edit routes, whatever only() lists.
+        if ($api) unset($actions['create'], $actions['edit']);
+        foreach ($actions as $action => [$path, $methods]) {
+            if (($only !== null && !in_array($action, $only, true))
+                || ($except !== null && in_array($action, $except, true))) continue;
             $this->add($path, $methods, $controller !== '' ? $controller . '::' . $action : '', $context['host']);
         }
     }

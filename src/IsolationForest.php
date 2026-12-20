@@ -4,6 +4,7 @@ namespace AIWAF;
 class IsolationForest
 {
     private array $trees = [];
+    private ?\AIWAF\Core\IsolationForestAlgorithm $algorithm = null;
     private int $nTrees;
     private int $sampleSize;
 
@@ -13,67 +14,43 @@ class IsolationForest
         $this->sampleSize = $sampleSize;
     }
 
-    public function fit(array $X): void
+    /**
+     * @param array<string, mixed> $options IsolationForestAlgorithm::train() options (contamination,
+     *                                      maxSamples, maxFeatures, bootstrap, randomState, ...); they
+     *                                      override the tree count and sample size given to the constructor.
+     */
+    public function fit(array $X, array $options = []): void
     {
-        for ($i = 0; $i < $this->nTrees; $i++) {
-            $sample = $this->randomSample($X, $this->sampleSize);
-            $this->trees[] = $this->buildTree($sample);
-        }
+        $this->algorithm = \AIWAF\Core\IsolationForestAlgorithm::train($X, array_merge([
+            'nEstimators' => $this->nTrees,
+            'maxSamples' => $this->sampleSize,
+            'maxFeatures' => 1.0,
+        ], $options));
+        $this->trees = $this->algorithm->toState()['trees'];
     }
 
-    private function buildTree(array $X, int $depth = 0)
+    /**
+     * Anomalies by the cutoff the model learned in training (from its contamination), as the Python,
+     * Node.js and Java packages decide: -1 anomalous, 1 normal. Null for a legacy model, which has
+     * no learned cutoff; use predict() with a score threshold for it.
+     *
+     * @return array<int, int>|null
+     */
+    public function predictLearned(array $X): ?array
     {
-        if (count($X) <= 1 || $depth > log(count($X) + 1, 2)) {
-            return null;
-        }
-    
-        $firstRow = reset($X);
-        if (empty($firstRow)) {
-            return null;
-        }
-    
-        $featureIndex = array_rand($firstRow);
-        $featureValues = array_column($X, $featureIndex);
-    
-        $min = min($featureValues);
-        $max = max($featureValues);
-    
-        if ($min === $max) {
-            return null;
-        }
-    
-        $splitValue = $min + (mt_rand() / mt_getrandmax()) * ($max - $min);
-    
-        $left = array_filter($X, fn($row) => $row[$featureIndex] < $splitValue);
-        $right = array_filter($X, fn($row) => $row[$featureIndex] >= $splitValue);
-    
-        if (empty($left) || empty($right)) {
-            return null; // no point splitting further
-        }
-    
-        return [
-            'feature' => $featureIndex,
-            'split' => $splitValue,
-            'left' => $this->buildTree($left, $depth + 1),
-            'right' => $this->buildTree($right, $depth + 1),
-        ];
+        return $this->algorithm !== null ? $this->algorithm->predict($X) : null;
     }
     
 
-    private function randomSample(array $X, int $size): array
+    public function pathLength(array $row, $tree, int $depth = 0): float
     {
-        if (count($X) <= $size) {
-            return $X;
+        if (is_array($tree) && array_key_exists('splitAttr', $tree)) {
+            $attr = $tree['splitAttr'];
+            if ($attr !== null && is_array($tree['left'] ?? null) && is_array($tree['right'] ?? null)) {
+                return $this->pathLength($row, $row[$attr] < $tree['splitValue'] ? $tree['left'] : $tree['right'], $depth + 1);
+            }
+            return (float) $depth + \AIWAF\Core\IsolationForestAlgorithm::averagePathLength((int) $tree['size']);
         }
-    
-        $keys = array_rand($X, $size);
-        $keys = is_array($keys) ? $keys : [$keys];
-        return array_map(fn($k) => $X[$k], $keys);
-    }
-    
-
-    public function pathLength(array $row, $tree, int $depth = 0): int
-    {
         if ($tree === null) {
             return $depth;
         }
@@ -89,6 +66,9 @@ class IsolationForest
 
     public function scoreSamples(array $X): array
     {
+        if ($this->algorithm !== null) {
+            return array_map(fn(array $row): float => $this->algorithm->anomalyScore($row), $X);
+        }
         $scores = [];
         foreach ($X as $row) {
             $paths = array_map(fn($tree) => $this->pathLength($row, $tree), $this->trees);
@@ -100,8 +80,9 @@ class IsolationForest
 
     private function anomalyScore(float $avgPathLength): float
     {
-        $c = 2 * (log($this->sampleSize - 1) + 0.5772) - (2 * ($this->sampleSize - 1) / $this->sampleSize);
-        return pow(2, -$avgPathLength / $c);
+        $c = \AIWAF\Core\IsolationForestAlgorithm::averagePathLength($this->sampleSize);
+        // A one-row sample isolates nothing: score it as neither normal nor anomalous.
+        return $c > 0.0 ? pow(2, -$avgPathLength / $c) : 0.5;
     }
 
     public function predict(array $X, float $threshold = 0.8): array
@@ -134,14 +115,24 @@ class IsolationForest
             }
 
             $tmp = $path . '.' . uniqid('tmp_', true);
+            // First, so loadModel() can read it cheaply: it keeps each saved model's cache key unique.
+            $modelId = bin2hex(random_bytes(8));
             $artifact = [
-                'schema_version' => '1.0',
+                'model_id' => $modelId,
+                'schema_version' => $this->algorithm !== null ? '2.0' : '1.0',
                 'n_trees' => $this->nTrees,
                 'sample_size' => $this->sampleSize,
                 'trained_at' => gmdate('Y-m-d\TH:i:s\Z'),
-                'trees' => $this->trees,
+                // Readers before 2.0 score these legacy-shaped trees; 2.0 readers use algorithm_state.
+                'trees' => $this->algorithm !== null ? array_map([self::class, 'legacyTree'], $this->trees) : $this->trees,
             ];
-            $payload = json_encode($artifact, JSON_PRETTY_PRINT);
+            if ($this->algorithm !== null) {
+                $artifact['algorithm'] = 'php_isolation_forest';
+                $artifact['algorithm_state'] = $this->algorithm->toState();
+                $artifact['feature_count'] = $this->algorithm->toState()['nFeaturesIn_'];
+            }
+            // Compact: protect() reads this file, so its size is paid on requests that load it.
+            $payload = json_encode($artifact);
             if (file_put_contents($tmp, $payload) === false) {
                 @unlink($tmp);
                 throw new \RuntimeException('Unable to write model temp file: ' . $tmp);
@@ -151,14 +142,34 @@ class IsolationForest
                 @unlink($tmp);
                 throw new \RuntimeException('Unable to replace model file: ' . $path);
             }
+            if ($this->algorithm !== null) {
+                clearstatcache(true, $path);
+                $key = \AIWAF\Core\ModelCache::key($path, (int) fileinode($path), (int) filemtime($path), (int) filesize($path), $modelId);
+                \AIWAF\Core\ModelCache::prime($key, $path, ['state' => $this->algorithm->toState()]);
+            }
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
         }
     }
 
+    /** A 2.0 tree in the shape earlier readers expect: feature/split nodes, null leaves. */
+    private static function legacyTree(?array $tree): ?array
+    {
+        if ($tree === null || ($tree['splitAttr'] ?? null) === null) {
+            return null;
+        }
+        return [
+            'feature' => $tree['splitAttr'],
+            'split' => $tree['splitValue'],
+            'left' => self::legacyTree($tree['left'] ?? null),
+            'right' => self::legacyTree($tree['right'] ?? null),
+        ];
+    }
+
     public function loadModel(string $path): void
     {
+        clearstatcache(true, $path);
         if (!is_file($path)) {
             throw new \RuntimeException('Model file does not exist: ' . $path);
         }
@@ -166,11 +177,32 @@ class IsolationForest
         if ($size === false || $size > 52428800) {
             throw new \RuntimeException('Model file exceeds maximum allowed size: ' . $path);
         }
-        $raw = file_get_contents($path);
-        $decoded = json_decode((string) $raw, true);
-        if (!is_array($decoded)) {
-            throw new \RuntimeException('Invalid model JSON in ' . $path);
+        $key = \AIWAF\Core\ModelCache::key($path, (int) fileinode($path), (int) filemtime($path), $size,
+            \AIWAF\Core\ModelCache::modelId($path));
+        $model = \AIWAF\Core\ModelCache::get($key, $path);
+        if ($model === null) {
+            $raw = file_get_contents($path);
+            $decoded = json_decode((string) $raw, true);
+            if (!is_array($decoded)) {
+                throw new \RuntimeException('Invalid model JSON in ' . $path);
+            }
+            if (isset($decoded['algorithm_state']) && is_array($decoded['algorithm_state'])) {
+                // Validated once here; cached copies are used as they are.
+                $model = ['state' => \AIWAF\Core\IsolationForestAlgorithm::fromState($decoded['algorithm_state'])->toState()];
+            } else {
+                $model = ['legacy' => $decoded];
+            }
+            \AIWAF\Core\ModelCache::put($key, $path, $model);
         }
+        if (isset($model['state'])) {
+            $this->algorithm = \AIWAF\Core\IsolationForestAlgorithm::fromState($model['state'], false);
+            $this->trees = $model['state']['trees'];
+            $this->nTrees = count($this->trees);
+            $this->sampleSize = $model['state']['maxSamples_'];
+            return;
+        }
+        $decoded = $model['legacy'];
+        $this->algorithm = null;
         if (isset($decoded['trees']) && is_array($decoded['trees'])) {
             $this->trees = $decoded['trees'];
             if (isset($decoded['n_trees']) && is_int($decoded['n_trees'])) {

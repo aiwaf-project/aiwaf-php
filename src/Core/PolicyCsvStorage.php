@@ -29,7 +29,7 @@ final class PolicyCsvStorage
 
     public function __construct(?string $dataDir = null, ?callable $clock = null)
     {
-        $resolved = $dataDir ?: (getenv('AIWAF_DATA_DIR') ?: StorageSchema::DEFAULT_DATA_DIR);
+        $resolved = $dataDir ?: (\AIWAF\Core\Env::path('AIWAF_DATA_DIR') ?: \AIWAF\Core\Env::fromRoot(StorageSchema::DEFAULT_DATA_DIR));
         $this->dataDir = rtrim((string) $resolved, DIRECTORY_SEPARATOR);
         $this->clock = $clock ?: static function (): float {
             return microtime(true);

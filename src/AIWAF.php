@@ -134,7 +134,7 @@ class AIWAF
         ];
 
         $registerShutdown = (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg')
-            || getenv('AIWAF_REGISTER_SHUTDOWN') === '1';
+            || \AIWAF\Core\Env::get('AIWAF_REGISTER_SHUTDOWN') === '1';
         if ($registerShutdown && !self::$shutdownRegistered) {
             self::$shutdownRegistered = true;
             register_shutdown_function(static function (): void {
@@ -193,7 +193,7 @@ class AIWAF
         $contentLength = $_SERVER['CONTENT_LENGTH'] ?? null;
         if (!$pathExempt && $maxBodyBytes > 0 && $contentLength !== null && ctype_digit((string) $contentLength)
             && (float) $contentLength > $maxBodyBytes) {
-            self::deny($ip, 'Request body too large', 413, false);
+            self::deny($ip, 'Request body too large', 413, false, null, 'request_shape');
         }
         if (!$pathExempt && $maxBodyBytes > 0 && ($contentLength === null || !ctype_digit((string) $contentLength))
             && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
@@ -211,7 +211,7 @@ class AIWAF
                 }
             }
             if ($bodyTooLarge) {
-                self::deny($ip, 'Request body too large', 413, false);
+                self::deny($ip, 'Request body too large', 413, false, null, 'request_shape');
             }
         }
 
@@ -276,7 +276,7 @@ class AIWAF
                     Utils::log('Injection risk ' . $ev['rule'] . ' sink=' . $ev['sink'] . ' route=' . $ev['route']);
                 }
                 if ($riskMode === 'block') {
-                    self::deny($ip, $riskEvents[0]['rule'], 403, true, $runtimeConfig);
+                    self::deny($ip, $riskEvents[0]['rule'], 403, true, $runtimeConfig, 'injection_risk');
                 }
             }
         }
@@ -300,9 +300,9 @@ class AIWAF
                 Utils::log('Route schema ' . $review['action'] . ' route=' . $review['route'] . ' detail=' . substr((string) $detail, 0, 64));
                 if ($schemaMode === 'enforce') {
                     if ($review['action'] === 'mismatch') {
-                        self::deny($ip, 'schema_type_mismatch', 403, false, $runtimeConfig);
+                        self::deny($ip, 'schema_type_mismatch', 403, false, $runtimeConfig, 'request_shape');
                     } elseif ($review['action'] === 'unexpected') {
-                        self::deny($ip, 'schema_unexpected_input', 403, false, $runtimeConfig);
+                        self::deny($ip, 'schema_unexpected_input', 403, false, $runtimeConfig, 'request_shape');
                     } elseif ($review['action'] === 'relax') {
                         $sqlDetailed = null;
                     }
@@ -314,7 +314,7 @@ class AIWAF
             self::$requestContext['flagged'] = true;
             Utils::log('SQL inspection ' . $sqlDetailed['rule'] . ': ' . $ip);
             if ($sqlMode === 'block' && !$ipExempt) {
-                self::deny($ip, $sqlDetailed['rule'], (int) $sqlDetailed['status'], false, $runtimeConfig);
+                self::deny($ip, $sqlDetailed['rule'], (int) $sqlDetailed['status'], false, $runtimeConfig, 'sql_injection');
             }
         }
 
@@ -338,7 +338,7 @@ class AIWAF
             );
             if ($methodDecision->action === \AIWAF\Core\MethodDecision::ACTION_BLOCK) {
                 Utils::log("Method Validation Blocked: $ip (" . $methodDecision->reason . ")");
-                self::deny($ip, $methodDecision->message ?: 'Method validation', $methodDecision->statusCode, true, $runtimeConfig);
+                self::deny($ip, $methodDecision->message ?: 'Method validation', $methodDecision->statusCode, true, $runtimeConfig, 'method_validation');
             }
         }
 
@@ -366,7 +366,7 @@ class AIWAF
                     Utils::log("Suspicious header profile detected but exempt IP skipped blocking: $ip ($headerIssue)");
                 } elseif ((bool) $runtimeConfig->get('header_validation.block_suspicious', true)) {
                     Utils::log("Suspicious header profile blocked: $ip ($headerIssue)");
-                    self::deny($ip, $headerIssue, 403, true, $runtimeConfig);
+                    self::deny($ip, $headerIssue, 403, true, $runtimeConfig, 'header_validation');
                 } else {
                     Utils::log("Suspicious header profile detected (block disabled): $ip ($headerIssue)");
                 }
@@ -383,7 +383,7 @@ class AIWAF
             }
             if (IPBlocker::isBlocked($ip)) {
                 Utils::log("Blocked IP tried to access: $ip");
-                self::deny($ip, 'IP already blocklisted', 403, false, $runtimeConfig);
+                self::deny($ip, 'IP already blocklisted', 403, false, $runtimeConfig, 'blocklist');
             }
         }
 
@@ -398,7 +398,7 @@ class AIWAF
                     $dynamicCountries
                 );
                 if ($geoDecision['should_block']) {
-                    self::deny($ip, $geoDecision['reason'], 403, true, $runtimeConfig);
+                    self::deny($ip, $geoDecision['reason'], 403, true, $runtimeConfig, 'geo_block');
                 }
             }
         }
@@ -408,14 +408,26 @@ class AIWAF
         $featureVector = self::extractRequestFeatures($pathKnown, $ip, $recentHistory);
         $iso = new IsolationForest();
         $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
-        $disableAi = filter_var(getenv('AIWAF_DISABLE_AI'), FILTER_VALIDATE_BOOLEAN);
-        $anomalyThreshold = (float) $runtimeConfig->get('ai_anomaly_threshold', Config::$aiAnomalyThreshold);
+        $disableAi = filter_var(\AIWAF\Core\Env::get('AIWAF_DISABLE_AI'), FILTER_VALIDATE_BOOLEAN);
+        $anomalyThreshold = self::anomalyThreshold($runtimeConfig);
 
         if (!$ipExempt && $aiAnomalyEnabled && $shouldRun('ai_anomaly') && !$disableAi && file_exists($modelPath) && self::hasMinimumAiLogLines(self::HARD_MIN_AI_LOG_LINES)) {
-            $iso->loadModel($modelPath);
-            $score = $iso->scoreSamples([$featureVector])[0];
+            // A model that can't be loaded or doesn't fit the request's features skips this check;
+            // it must not fail the request.
+            $anomalous = null;
+            try {
+                $iso->loadModel($modelPath);
+                $anomalous = self::isAnomalous($iso, $featureVector, $anomalyThreshold);
+            } catch (\Throwable $e) {
+                // Once per process: the same model keeps failing until it is retrained.
+                static $loggedSkip = false;
+                if (!$loggedSkip) {
+                    $loggedSkip = true;
+                    Utils::log('AIWAF anomaly check skipped: ' . $e->getMessage());
+                }
+            }
 
-            if ($score > $anomalyThreshold) {
+            if ($anomalous === true) {
                 if (self::shouldBlockAfterAnomalyPrediction($featureVector)) {
                     $staticKeywords = ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'];
                     $pathExistsFn = static function (string $candidatePath) use ($knownPaths, $manifestRoutes): bool {
@@ -482,6 +494,8 @@ class AIWAF
         }
 
         if (!$ipExempt && $ipKeywordBlockEnabled && $shouldRun('ip_keyword_block')) {
+            $allowedKeywords = array_map('strval', (array) $runtimeConfig->get('ip_keyword_block.allowed_path_keywords', []));
+            $exemptKeywords = array_map('strval', (array) $runtimeConfig->get('ip_keyword_block.exempt_keywords', []));
             $kwDecision = \AIWAF\Core\KeywordPolicy::evaluate([
                 'path' => $path,
                 'query_keys' => array_map('strval', array_keys($_GET)),
@@ -489,8 +503,13 @@ class AIWAF
                 'keyword_learning_enabled' => (bool) $runtimeConfig->get('ip_keyword_block.keyword_learning_enabled', true),
                 'static_keywords' => ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'],
                 'dynamic_keywords' => DynamicKeywordManager::getKeywords(),
-                'legitimate_keywords' => TrainingLogic::getDefaultLegitimateKeywords(),
-                'exempt_keywords' => [],
+                'legitimate_keywords' => array_merge(
+                    TrainingLogic::getDefaultLegitimateKeywords(),
+                    self::routeKeywords($manifestRoutes, $knownPaths),
+                    $allowedKeywords,
+                    $exemptKeywords
+                ),
+                'exempt_keywords' => $exemptKeywords,
                 'safe_prefixes' => [],
                 'malicious_keywords' => (array) $runtimeConfig->get('ip_keyword_block.malicious_keywords', []),
                 'is_malicious_context' => static function (string $seg) use ($path): bool {
@@ -501,7 +520,7 @@ class AIWAF
                 DynamicKeywordManager::addKeywords($kwDecision['learned_keywords']);
             }
             if ($kwDecision['block_reason'] !== null) {
-                self::deny($ip, $kwDecision['block_reason'], 403, true, $runtimeConfig);
+                self::deny($ip, $kwDecision['block_reason'], 403, true, $runtimeConfig, 'ip_keyword_block');
             }
         }
 
@@ -591,7 +610,8 @@ class AIWAF
                 ];
                 if ($statusCode === 404) {
                     $decision = \AIWAF\Core\UuidTamper::recordUuidSignal($reqIp, 'not_found', $now, $uuidConfig);
-                    if (!empty($decision['blocked']) && !self::$monitorMode) {
+                    if (!empty($decision['blocked']) && !self::$monitorMode
+                        && (bool) $runtimeConfig->get('blacklist.ip_blocking_enabled', true)) {
                         \AIWAF\Core\StorageBackend::resolve($runtimeConfig)->blockIp(
                             $reqIp,
                             'UUID tampering (404) score=' . $decision['score'],
@@ -737,15 +757,184 @@ class AIWAF
         }
     }
 
-    private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null): void
+    /**
+     * The request's headers (redacted and limited as the blacklist settings say), query string and
+     * host, saved with a block when AIWAF_BLOCKLIST_STORE_EXTENDED_INFO is on, as the Python package does.
+     *
+     * @return array{headers: array<string, string>, query_string?: string, host?: string}
+     */
+    public static function extendedRequestInfo(RuntimeConfig $runtimeConfig): array
+    {
+        $maxHeaders = max(0, (int) $runtimeConfig->get('blacklist.max_headers', 50));
+        $maxLength = max(0, (int) $runtimeConfig->get('blacklist.max_header_value_length', 512));
+        // Credentials are always redacted; AIWAF_BLOCKLIST_REDACT_HEADERS adds to them.
+        $redact = array_flip(array_map(static fn($h): string => strtolower(trim((string) $h)), array_merge(
+            self::ALWAYS_REDACTED_HEADERS,
+            (array) $runtimeConfig->get('blacklist.redact_headers', ['Authorization', 'Cookie', 'Set-Cookie'])
+        )));
+        $limit = static function (string $value) use ($maxLength): string {
+            return ($maxLength > 0 && strlen($value) > $maxLength) ? substr($value, 0, $maxLength) . '...(truncated)' : $value;
+        };
+        $headers = [];
+        foreach ($_SERVER as $key => $value) {
+            if (count($headers) >= $maxHeaders) {
+                break;
+            }
+            $key = (string) $key;
+            if (strpos($key, 'HTTP_') === 0) {
+                $raw = substr($key, 5);
+            } elseif ($key === 'CONTENT_TYPE' || $key === 'CONTENT_LENGTH') {
+                $raw = $key;
+            } else {
+                continue;
+            }
+            $name = implode('-', array_map(static fn(string $part): string => ucfirst(strtolower($part)), explode('_', $raw)));
+            $lower = strtolower($name);
+            $headers[$name] = (isset($redact[$lower]) || preg_match(self::CREDENTIAL_NAME, $lower) === 1)
+                ? '[redacted]' : $limit(is_scalar($value) ? (string) $value : '');
+        }
+        $info = ['headers' => $headers];
+        $query = (string) ($_SERVER['QUERY_STRING'] ?? '');
+        if ($query !== '') {
+            $info['query_string'] = $limit(self::redactQuery($query));
+        }
+        $host = (string) ($_SERVER['HTTP_HOST'] ?? '');
+        if ($host !== '') {
+            $info['host'] = $limit($host);
+        }
+        return $info;
+    }
+
+    /** Headers redacted in saved request details whatever AIWAF_BLOCKLIST_REDACT_HEADERS says. */
+    private const ALWAYS_REDACTED_HEADERS = ['Authorization', 'Proxy-Authorization', 'Cookie', 'Set-Cookie',
+        'X-Api-Key', 'X-Auth-Token', 'X-Csrf-Token', 'X-Xsrf-Token'];
+
+    /** Header and query names that look like credentials; their values are saved as [redacted]. */
+    private const CREDENTIAL_NAME = '/token|key|secret|passw|auth|session|signature|credential|jwt|cookie/';
+
+    /** Query values whose names look like credentials, as [redacted]; the rest of the query is kept. */
+    private static function redactQuery(string $query): string
+    {
+        return (string) preg_replace_callback('/(^|&)([^=&]*)=([^&]*)/', static function (array $m): string {
+            $name = strtolower(urldecode($m[2]));
+            return (preg_match(self::CREDENTIAL_NAME, $name) === 1 || preg_match('/sig$|code$/', $name) === 1)
+                ? $m[1] . $m[2] . '=[redacted]' : $m[0];
+        }, $query);
+    }
+
+    /** The score threshold for models without a learned cutoff (trained before 1.3.0). */
+    private const LEGACY_ANOMALY_THRESHOLD = 0.65;
+
+    /**
+     * By the model's learned cutoff, unless a fixed score threshold is set; a legacy model, which has
+     * no learned cutoff, uses LEGACY_ANOMALY_THRESHOLD.
+     */
+    public static function isAnomalous(IsolationForest $model, array $featureVector, ?float $threshold): bool
+    {
+        $learned = $threshold === null ? $model->predictLearned([$featureVector]) : null;
+        if ($learned !== null) {
+            return $learned[0] === -1;
+        }
+        return $model->scoreSamples([$featureVector])[0] > ($threshold ?? self::LEGACY_ANOMALY_THRESHOLD);
+    }
+
+    /** A fixed score threshold when one is set (AIWAF_AI_ANOMALY_THRESHOLD), else null for the learned cutoff. */
+    private static function anomalyThreshold(RuntimeConfig $runtimeConfig): ?float
+    {
+        $value = $runtimeConfig->get('ai_anomaly_threshold', Config::$aiAnomalyThreshold);
+        return is_numeric($value) ? (float) $value : null;
+    }
+
+    /**
+     * Training options from the AIWAF_AI_* settings, with the Python package's defaults: 100 trees,
+     * samples of up to 256 rows, 5% contamination, every feature, no bootstrap, seed 42. A value that
+     * isn't valid is logged and its default used.
+     *
+     * @return array<string, mixed>
+     */
+    public static function forestTrainingOptions(RuntimeConfig $runtimeConfig): array
+    {
+        $options = ['nEstimators' => 100, 'maxSamples' => 'auto', 'contamination' => 0.05,
+            'maxFeatures' => 1.0, 'bootstrap' => false, 'randomState' => 42];
+        $read = static function (string $key, string $setting, string $option, callable $valid) use ($runtimeConfig, &$options): void {
+            $raw = $runtimeConfig->get('ai_training.' . $key);
+            if ($raw === null || $raw === '') {
+                return;
+            }
+            $value = $valid(is_string($raw) ? strtolower(trim($raw)) : $raw);
+            if ($value === null) {
+                Utils::log("Ignoring $setting=" . (is_scalar($raw) ? (string) $raw : gettype($raw)) . '; using the default');
+                return;
+            }
+            $options[$option] = $value;
+        };
+        // A count (whole number) or a fraction of the rows (0 < x <= 1), as scikit-learn takes them.
+        $countOrFraction = static function ($v) {
+            if ($v === 'auto') return 'auto';
+            if (!is_numeric($v)) return null;
+            $f = (float) $v;
+            if (preg_match('/^\d+$/', (string) $v) === 1 && (int) $v >= 1) return (int) $v;
+            return ($f > 0.0 && $f <= 1.0) ? $f : null;
+        };
+        $read('n_estimators', 'AIWAF_AI_N_ESTIMATORS', 'nEstimators', static fn($v) => (is_numeric($v) && (int) $v >= 1 && (int) $v <= 1000 && (float) $v == (int) $v) ? (int) $v : null);
+        $read('max_samples', 'AIWAF_AI_MAX_SAMPLES', 'maxSamples', $countOrFraction);
+        $read('contamination', 'AIWAF_AI_CONTAMINATION', 'contamination', static fn($v) => $v === 'auto' ? 'auto'
+            : ((is_numeric($v) && (float) $v > 0.0 && (float) $v <= 0.5) ? (float) $v : null));
+        $read('max_features', 'AIWAF_AI_MAX_FEATURES', 'maxFeatures', static fn($v) => $v === 'auto' ? null : $countOrFraction($v));
+        $read('bootstrap', 'AIWAF_AI_BOOTSTRAP', 'bootstrap', static fn($v) => is_bool($v) ? $v : filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE));
+        $read('random_state', 'AIWAF_AI_RANDOM_STATE', 'randomState', static fn($v) => (is_numeric($v) && (float) $v == (int) $v && (int) $v >= 0) ? (int) $v : null);
+        return $options;
+    }
+
+    /**
+     * Words the app's own routes use, as Python's middleware takes them from the URL patterns: each
+     * path split as KeywordPolicy splits request paths, keeping words of three or more characters
+     * with a letter. Placeholders such as {id} or <int:pk> leave only short or generic parts.
+     *
+     * @param array<string, mixed> $manifestRoutes
+     * @param array<int, mixed> $knownPaths
+     * @return array<int, string>
+     */
+    private static function routeKeywords(array $manifestRoutes, array $knownPaths): array
+    {
+        static $memo = [];
+        $paths = array_merge(array_map('strval', array_keys($manifestRoutes)), array_map('strval', $knownPaths));
+        $key = md5(implode("\n", $paths));
+        if (isset($memo[$key])) {
+            return $memo[$key];
+        }
+        $words = [];
+        foreach ($paths as $path) {
+            // Drop placeholders first so their names ({token}, <slug:name>) don't become words.
+            $stripped = preg_replace('/\{[^}]*\}|<[^>]*>/', ' ', strtolower($path)) ?? '';
+            foreach (preg_split('/\W+/', $stripped, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $word) {
+                if (strlen($word) > 2 && preg_match('/[a-z]/', $word) === 1) {
+                    $words[$word] = true;
+                }
+            }
+        }
+        if (count($memo) > 8) {
+            $memo = [];
+        }
+        return $memo[$key] = array_keys($words);
+    }
+
+    /**
+     * @param string|null $rule The telemetry rule name (TelemetryHook::RUNTIME_RULES); when null it
+     *                          is worked out from $reason.
+     */
+    private static function deny(string $ip, string $reason, int $status = 403, bool $blocklist = true, ?RuntimeConfig $runtimeConfig = null, ?string $rule = null): void
     {
         self::$requestContext['flagged'] = true;
         if (self::$monitorMode) {
             Utils::log("AIWAF monitor: would block $ip with $status ($reason)");
+            \AIWAF\Core\Telemetry::countRuntimeRule($rule ?? $reason, 'php', 'monitor');
             return;
         }
-        \AIWAF\Core\Telemetry::countRuntimeRule($reason);
-        if ($blocklist) {
+        \AIWAF\Core\Telemetry::countRuntimeRule($rule ?? $reason);
+        // AIWAF_ENABLE_IP_BLOCKING=false still refuses the request but adds nothing to the blocklist,
+        // as in the Python package.
+        if ($blocklist && ($runtimeConfig === null || (bool) $runtimeConfig->get('blacklist.ip_blocking_enabled', true))) {
             $useReputation = $runtimeConfig ? (bool) $runtimeConfig->get('blacklist.reputation_enabled', true) : true;
             $permanentThreshold = $runtimeConfig ? (int) $runtimeConfig->get('blacklist.permanent_block_threshold', 5) : 5;
             $extendedInfo = [
@@ -753,6 +942,9 @@ class AIWAF
                 'method' => strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
                 'user_agent' => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 256),
             ];
+            if ($runtimeConfig !== null && (bool) $runtimeConfig->get('blacklist.store_extended_info', false)) {
+                $extendedInfo += self::extendedRequestInfo($runtimeConfig);
+            }
             IPBlocker::blockIp($ip, $reason, null, $extendedInfo, $useReputation, $permanentThreshold);
         }
         if ($status === 429) \AIWAF\Core\BlockResponses::sendThrottleResponse();
@@ -858,13 +1050,27 @@ class AIWAF
 
     private static function hasMinimumAiLogLines(int $required): bool
     {
-        $featureLogPath = getenv('AIWAF_FEATURE_LOG');
+        $featureLogPath = \AIWAF\Core\Env::path('AIWAF_FEATURE_LOG');
         if (!is_string($featureLogPath) || trim($featureLogPath) === '') {
             $featureLogPath = \AIWAF\Core\Paths::resource('request_features.csv');
         }
 
-        if (!is_file($featureLogPath)) {
+        clearstatcache(true, $featureLogPath);
+        $stat = @stat($featureLogPath);
+        if ($stat === false || !is_file($featureLogPath)) {
             return false;
+        }
+
+        // The log only grows until it is rotated (a new file) or truncated (smaller). Once it has had
+        // enough lines, remember the inode and the byte offset where the count was reached, so later
+        // requests skip the count while the same file is at least that long.
+        $proof = self::logLineProofFile($featureLogPath, $required);
+        if ($proof !== null) {
+            $saved = @file_get_contents($proof);
+            if (is_string($saved) && preg_match('/^(\d+):(\d+)$/', $saved, $m) === 1
+                && (int) $m[1] === (int) $stat['ino'] && (int) $stat['size'] >= (int) $m[2]) {
+                return true;
+            }
         }
 
         $handle = @fopen($featureLogPath, 'rb');
@@ -883,9 +1089,30 @@ class AIWAF
             }
             $count++;
         }
+        $offset = ftell($handle);
         fclose($handle);
 
+        if ($count >= $required && $proof !== null && $offset !== false) {
+            $tmp = $proof . '.' . getmypid();
+            if (@file_put_contents($tmp, $stat['ino'] . ':' . $offset) !== false) {
+                @rename($tmp, $proof);
+            }
+        }
+
         return $count >= $required;
+    }
+
+    /**
+     * Where hasMinimumAiLogLines() remembers a passed count: in a folder only this user can change, so
+     * nobody else can switch the AI check on early. Null when that folder isn't safe.
+     */
+    private static function logLineProofFile(string $featureLogPath, int $required): ?string
+    {
+        $dir = \AIWAF\Core\PrivateDir::path('state');
+        if (!\AIWAF\Core\PrivateDir::ensure($dir)) {
+            return null;
+        }
+        return $dir . '/loglines-' . substr(hash('sha256', $featureLogPath . '|' . $required), 0, 16);
     }
 
     /**
@@ -1067,7 +1294,7 @@ class AIWAF
             'blocked_country_top' => [],
         ];
 
-        $logPath = getenv('AIWAF_ACCESS_LOG');
+        $logPath = \AIWAF\Core\Env::path('AIWAF_ACCESS_LOG');
         if (!is_string($logPath) || trim($logPath) === '') {
             Utils::log('Training skipped: AIWAF_ACCESS_LOG is not configured.');
             self::recordTrainingTelemetry($telemetry, 'skipped-no-log-path');
@@ -1119,7 +1346,7 @@ class AIWAF
 
         $telemetry['parsed_rows'] = count($parsed);
 
-        $minTrainLogsRaw = getenv('AIWAF_MIN_TRAIN_LOGS');
+        $minTrainLogsRaw = \AIWAF\Core\Env::get('AIWAF_MIN_TRAIN_LOGS');
         $minTrainLogs = $minTrainLogsRaw === false ? 50 : max(1, (int) $minTrainLogsRaw);
         if (count($parsed) < $minTrainLogs) {
             Utils::log('Training skipped: insufficient parsed logs.');
@@ -1145,11 +1372,11 @@ class AIWAF
         );
 
         $staticKw = ['.env', '.git', '.bak', 'conflg', 'shell', 'filemanager'];
-        $pythonBatchRaw = getenv('AIWAF_PYTHON_FEATURE_BATCH_SIZE');
+        $pythonBatchRaw = \AIWAF\Core\Env::get('AIWAF_PYTHON_FEATURE_BATCH_SIZE');
         $pythonBatchSize = $pythonBatchRaw === false ? 2000 : max(1, (int) $pythonBatchRaw);
-        $pythonChunkRaw = getenv('AIWAF_PYTHON_PARALLEL_CHUNK_SIZE');
+        $pythonChunkRaw = \AIWAF\Core\Env::get('AIWAF_PYTHON_PARALLEL_CHUNK_SIZE');
         $pythonChunkSize = $pythonChunkRaw === false ? $pythonBatchSize : max(1, (int) $pythonChunkRaw);
-        $pythonWorkersRaw = getenv('AIWAF_PYTHON_PARALLEL_WORKERS');
+        $pythonWorkersRaw = \AIWAF\Core\Env::get('AIWAF_PYTHON_PARALLEL_WORKERS');
         $pythonWorkers = $pythonWorkersRaw === false
             ? max(1, min((int) (getenv('NUMBER_OF_PROCESSORS') ?: 1), 32))
             : max(1, (int) $pythonWorkersRaw);
@@ -1166,13 +1393,33 @@ class AIWAF
 
         $telemetry['feature_rows'] = count($features);
 
+        // The app's own words are never learned: its route words, AIWAF_ALLOWED_PATH_KEYWORDS and
+        // AIWAF_EXEMPT_KEYWORDS. Those two are also taken out of what earlier runs learned.
+        $manifestRoutes = [];
+        try {
+            $manifest = \AIWAF\Core\PathManifest::loadManifest(
+                (string) $runtimeConfig->get('manifest_path', \AIWAF\Core\PathManifest::DEFAULT_MANIFEST_PATH));
+            $manifestRoutes = is_array($manifest['routes'] ?? null) ? $manifest['routes'] : [];
+        } catch (\Throwable $e) {
+            // No manifest, or one that can't be read: known paths still count.
+        }
+        $ownKeywords = array_map('strtolower', array_merge(
+            array_map('strval', (array) $runtimeConfig->get('ip_keyword_block.allowed_path_keywords', [])),
+            array_map('strval', (array) $runtimeConfig->get('ip_keyword_block.exempt_keywords', []))
+        ));
+        if ($ownKeywords !== []) {
+            DynamicKeywordManager::removeKeywords($ownKeywords);
+        }
         $keywordTelemetry = $this->learnSuspiciousKeywords(
             $parsed,
             $staticKw,
             (array) $runtimeConfig->get('exempt_paths', Config::$exemptPaths),
-            static function (string $path) use ($knownPaths): bool {
-                return self::pathExists($path, $knownPaths);
-            }
+            static function (string $path) use ($knownPaths, $manifestRoutes): bool {
+                return self::pathExists($path, $knownPaths)
+                    || ($manifestRoutes !== [] && \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) !== null);
+            },
+            array_merge($ownKeywords, self::routeKeywords($manifestRoutes, $knownPaths)),
+            max(0, (int) $runtimeConfig->get('ip_keyword_block.dynamic_top_n', 10))
         );
         $telemetry['keyword_candidates'] = (int) ($keywordTelemetry['candidates'] ?? 0);
         $telemetry['keywords_learned'] = (int) ($keywordTelemetry['learned'] ?? 0);
@@ -1186,10 +1433,10 @@ class AIWAF
             return;
         }
 
-        $minAiLogsRaw = getenv('AIWAF_MIN_AI_LOGS');
+        $minAiLogsRaw = \AIWAF\Core\Env::get('AIWAF_MIN_AI_LOGS');
         $minAiLogsConfigured = $minAiLogsRaw === false ? $hardMinAiLogs : max(1, (int) $minAiLogsRaw);
         $minAiLogs = max($hardMinAiLogs, $minAiLogsConfigured);
-        $forceAi = $forceAi || filter_var(getenv('AIWAF_FORCE_AI_TRAINING'), FILTER_VALIDATE_BOOLEAN);
+        $forceAi = $forceAi || filter_var(\AIWAF\Core\Env::get('AIWAF_FORCE_AI_TRAINING'), FILTER_VALIDATE_BOOLEAN);
         if ($disableAi || (!$forceAi && count($parsed) < $minAiLogs) || $features === []) {
             self::recordTrainingTelemetry($telemetry, 'completed-keyword-only');
             return;
@@ -1212,23 +1459,41 @@ class AIWAF
             return;
         }
 
-        $forest = new IsolationForest(200, 32);
-        $forest->fit($matrix);
+        $forest = new IsolationForest();
+        $forest->fit($matrix, self::forestTrainingOptions($runtimeConfig));
         $modelPath = \AIWAF\Core\Paths::resource('forest_model.json');
         $forest->saveModel($modelPath);
 
-        $thresholdRaw = getenv('AIWAF_AI_ANOMALY_THRESHOLD');
-        if ($thresholdRaw !== false && is_numeric((string) $thresholdRaw)) {
-            $anomalyThreshold = (float) $thresholdRaw;
-        } else {
-            $anomalyThreshold = (float) $runtimeConfig->get('ai_anomaly_threshold', Config::$aiAnomalyThreshold);
+        $anomalyThreshold = self::anomalyThreshold($runtimeConfig);
+        $predictions = $anomalyThreshold === null
+            ? (array) $forest->predictLearned($matrix)
+            : $forest->predict($matrix, $anomalyThreshold);
+
+        // Only lines newer than the previous run are judged, as in the Python package: older lines
+        // were judged then, and judging them again would block an IP an admin has since unblocked.
+        // Log times only go to the second, so the mark also counts the lines judged in its last
+        // second: lines written in that second after the previous run read the log are still judged.
+        $recordList = array_values($records);
+        [$judgedUntil, $judgedAtMark] = self::trainingMark($logPath);
+        $times = [];
+        foreach ($recordList as $idx => $record) {
+            $times[$idx] = self::epochSeconds($record['timestamp'] ?? null);
         }
-
-        $predictions = $forest->predict($matrix, $anomalyThreshold);
-
+        $newest = $times === [] ? 0.0 : max($times);
+        $atNewest = count(array_keys($times, $newest, true));
+        $seenAtMark = 0;
         $anomalousIps = [];
         $statsByIp = [];
         foreach ($predictions as $idx => $pred) {
+            $ts = $times[$idx] ?? 0.0;
+            if ($judgedUntil !== null) {
+                if ($ts < $judgedUntil) {
+                    continue;
+                }
+                if ($ts === $judgedUntil && ++$seenAtMark <= $judgedAtMark) {
+                    continue;
+                }
+            }
             if ($pred !== -1) {
                 continue;
             }
@@ -1258,7 +1523,11 @@ class AIWAF
         $telemetry['anomalous_country_top'] = self::countryTop(array_keys($anomalousIps));
 
         $blockedIps = [];
+        $blockingEnabled = (bool) $runtimeConfig->get('blacklist.ip_blocking_enabled', true);
         foreach ($statsByIp as $ip => $stats) {
+            if (!$blockingEnabled || self::isIpExempt((string) $ip, $runtimeConfig)) {
+                continue;
+            }
             $requests = max(1, (int) $stats['requests']);
             $avgKwHits = (float) $stats['kw_hits_total'] / $requests;
             $avgBurst = (float) $stats['burst_total'] / $requests;
@@ -1280,7 +1549,55 @@ class AIWAF
 
         $telemetry['blocked_ips'] = count($blockedIps);
         $telemetry['blocked_country_top'] = self::countryTop($blockedIps);
+        self::saveTrainingMark($logPath, $newest, $atNewest);
         self::recordTrainingTelemetry($telemetry, 'completed-ai');
+    }
+
+    /** A log timestamp (DateTime or epoch number) as epoch seconds; 0 when there is none. */
+    private static function epochSeconds($timestamp): float
+    {
+        if ($timestamp instanceof \DateTimeInterface) {
+            return (float) $timestamp->format('U.u');
+        }
+        return is_numeric($timestamp) ? (float) $timestamp : 0.0;
+    }
+
+    /**
+     * Where training remembers how far through a log it has judged: beside the model, so it lasts
+     * across reboots and belongs to this app's blocklist, one file per log path.
+     */
+    private static function trainingMarkFile(string $logPath): string
+    {
+        return \AIWAF\Core\Paths::resource('training_mark_' . substr(hash('sha256', $logPath), 0, 16) . '.txt');
+    }
+
+    /**
+     * The newest log time an earlier run judged and how many lines it judged at that time, or
+     * [null, 0] before the first run.
+     *
+     * @return array{0: ?float, 1: int}
+     */
+    private static function trainingMark(string $logPath): array
+    {
+        $saved = @file_get_contents(self::trainingMarkFile($logPath));
+        if (!is_string($saved) || preg_match('/^(\d+(?:\.\d+)?)(?:\s+(\d+))?\s*$/', $saved, $m) !== 1) {
+            return [null, 0];
+        }
+        return [(float) $m[1], (int) ($m[2] ?? 0)];
+    }
+
+    private static function saveTrainingMark(string $logPath, float $newest, int $atNewest): void
+    {
+        $file = self::trainingMarkFile($logPath);
+        if ($newest <= 0.0 || !\AIWAF\Core\Paths::ensureParent($file)) {
+            return;
+        }
+        $tmp = $file . '.' . getmypid() . '.tmp';
+        if (@file_put_contents($tmp, sprintf('%.6F %d', $newest, $atNewest)) !== false) {
+            if (!@rename($tmp, $file)) {
+                @unlink($tmp);
+            }
+        }
     }
 
     /**
@@ -1288,11 +1605,14 @@ class AIWAF
      * @param array<int, string> $staticKw
      * @param array<int, string> $exemptPaths
      * @param callable|null $pathExistsFn fn(string $path): bool
+     * @param array<int, string> $appKeywords Words of the app's own that are never learned.
+     * @param int $topN At most this many keywords are learned per run (AIWAF_DYNAMIC_TOP_N).
      * @return array<string, int>
      */
-    private function learnSuspiciousKeywords(array $parsed, array $staticKw, array $exemptPaths, ?callable $pathExistsFn = null): array
+    private function learnSuspiciousKeywords(array $parsed, array $staticKw, array $exemptPaths, ?callable $pathExistsFn = null,
+        array $appKeywords = [], int $topN = 10): array
     {
-        $legitimate = array_flip(TrainingLogic::getDefaultLegitimateKeywords());
+        $legitimate = array_flip(array_merge(TrainingLogic::getDefaultLegitimateKeywords(), $appKeywords));
         $staticLookup = [];
         foreach ($staticKw as $kw) {
             $staticLookup[strtolower($kw)] = true;
@@ -1353,7 +1673,7 @@ class AIWAF
 
         $telemetry['candidates'] = count($tokenCounts);
 
-        if ($tokenCounts === []) {
+        if ($tokenCounts === [] || $topN <= 0) {
             return $telemetry;
         }
 
@@ -1366,7 +1686,7 @@ class AIWAF
             }
             $toLearn[] = $token;
             $i++;
-            if ($i >= 10) {
+            if ($i >= $topN) {
                 break;
             }
         }
@@ -1420,7 +1740,7 @@ class AIWAF
      */
     private static function knownPathsFromEnv(): array
     {
-        $raw = getenv('AIWAF_KNOWN_PATHS');
+        $raw = \AIWAF\Core\Env::get('AIWAF_KNOWN_PATHS');
         if ($raw === false) {
             return [];
         }

@@ -21,7 +21,7 @@ class Logger
         }
 
         // env-var?  e.g. export AIWAF_FEATURE_LOG=/var/log/aiwaf.csv
-        $env = getenv(self::ENV);
+        $env = \AIWAF\Core\Env::path(self::ENV);
         if ($env && $env !== '') {
             return $env;
         }
@@ -60,7 +60,8 @@ class Logger
         $ip = Utils::getClientIp();
         $status = $statusCode ?? (isset($_SERVER['REDIRECT_STATUS']) ? (int) $_SERVER['REDIRECT_STATUS'] : 200);
         $now = microtime(true);
-        $history = Core\RequestHistory::get($ip, $now);
+        // The stored history protect() scores with, not this process's memory (empty on each FPM request).
+        $history = Core\RequestHistory::get($ip, $now, Core\RequestHistory::DEFAULT_WINDOW_SECONDS, Config::toRuntimeConfig());
 
         $vector = Core\Anomaly::buildFeatureVector(
             $path,

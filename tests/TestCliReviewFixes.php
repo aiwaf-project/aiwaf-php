@@ -339,6 +339,28 @@ PHP);
         $this->assertStringContainsString('ALLOWED', $this->child($script, $env));
     }
 
+    public function testAModelThatDoesNotFitTheRequestSkipsTheAnomalyCheck(): void
+    {
+        // A valid 2.0 model trained on 3 features; the runtime vector has 6.
+        $forest = new \AIWAF\IsolationForest(5, 4);
+        $forest->fit([[1, 2, 3], [2, 3, 4], [9, 9, 9], [1, 1, 1]]);
+        $forest->saveModel($this->tmpDir . '/forest_model.json');
+        $featureLog = $this->tmpDir . '/features.csv';
+        file_put_contents($featureLog, str_repeat("1,0,0.1,0,1,0\n", 10000));
+        $script = "\$_SERVER['REQUEST_METHOD'] = 'GET'; \$_SERVER['REQUEST_URI'] = '/';\n"
+            . "\\AIWAF\\AIWAF::protect();\necho 'ALLOWED';\n";
+        $env = 'AIWAF_DISABLE_AI=0 AIWAF_RESOURCE_DIR=' . escapeshellarg($this->tmpDir)
+            . ' AIWAF_FEATURE_LOG=' . escapeshellarg($featureLog)
+            // The passed line count is remembered in the temp folder; keep it in this test's folder.
+            . ' TMPDIR=' . escapeshellarg($this->tmpDir)
+            . ' AIWAF_HEADER_VALIDATION_ENABLED=false AIWAF_HONEYPOT_ENABLED=false';
+
+        $out = $this->child($script, $env);
+        $this->assertStringContainsString('ALLOWED', $out);
+        $this->assertStringContainsString('anomaly check skipped: Wrong feature count', $out);
+        $this->assertStringNotContainsString('Fatal error', $out);
+    }
+
     public function testRuntimeTelemetryNeverCallsTheNetworkWhileBlocking(): void
     {
         $consent = $this->tmpDir . '/telemetry.json';

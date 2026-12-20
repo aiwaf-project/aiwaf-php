@@ -67,6 +67,11 @@ class TestIsolationForest extends TestCase
         $th = ($sN + $sA) / 2;
         $this->assertSame( 1, $loaded->predict([$normalVec ], $th)[0]);
         $this->assertSame(-1, $loaded->predict([$outlierVec], $th)[0]);
+        // With opcache on, loading also writes a compiled copy in this user's temp folder.
+        $prefix = \AIWAF\Core\ModelCache::compiledDir($path) . '/' . \AIWAF\Core\ModelCache::pathHash($path);
+        foreach (glob($prefix . '.*.php') ?: [] as $compiled) {
+            @unlink($compiled);
+        }
     }
 
     // ---------------------------------------------------------------------

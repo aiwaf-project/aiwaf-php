@@ -27,7 +27,7 @@ final class TrustedProxy
      */
     public static function proxyHeaderMode(): string
     {
-        $mode = strtolower(trim((string) (getenv('AIWAF_PROXY_HEADER') ?: 'auto')));
+        $mode = strtolower(trim((string) (\AIWAF\Core\Env::get('AIWAF_PROXY_HEADER') ?: 'auto')));
         if (in_array($mode, ['auto', 'x-forwarded-for', 'x-real-ip'], true)) {
             return $mode;
         }
@@ -99,7 +99,7 @@ final class TrustedProxy
     private static function ranges($configured): array
     {
         if ($configured === null) {
-            $environment = getenv('AIWAF_TRUSTED_PROXIES');
+            $environment = \AIWAF\Core\Env::get('AIWAF_TRUSTED_PROXIES');
             $configured = $environment === false ? self::DEFAULT_RANGES : $environment;
         }
         $entries = is_array($configured) ? $configured : explode(',', (string) $configured);

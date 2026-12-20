@@ -108,7 +108,21 @@ final class TelemetryHook
 
     public static function hasConsent(): bool
     {
-        $env = getenv('AIWAF_TELEMETRY_ENABLED');
+        // The opt-outs the other AIWAF runtimes honor (through aiwaf-telemetry) win over any saved
+        // consent: DO_NOT_TRACK set to anything but 0/false, or AIWAF_TELEMETRY=off.
+        $dnt = \AIWAF\Core\Env::get('DO_NOT_TRACK');
+        if ($dnt !== false && !in_array(strtolower(trim($dnt)), ['', '0', 'false', 'no', 'off'], true)) {
+            return false;
+        }
+        $telemetry = \AIWAF\Core\Env::get('AIWAF_TELEMETRY');
+        if ($telemetry !== false && trim($telemetry) !== '') {
+            $choice = filter_var(trim($telemetry), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($choice !== null) {
+                return $choice;
+            }
+        }
+
+        $env = \AIWAF\Core\Env::get('AIWAF_TELEMETRY_ENABLED');
         if ($env !== false && trim($env) !== '') {
             return filter_var($env, FILTER_VALIDATE_BOOLEAN);
         }
@@ -336,7 +350,7 @@ final class TelemetryHook
     {
         try {
             self::remember($payload);
-            $endpoint = trim((string) (getenv('AIWAF_TELEMETRY_ENDPOINT') ?: ''));
+            $endpoint = trim((string) (\AIWAF\Core\Env::get('AIWAF_TELEMETRY_ENDPOINT') ?: ''));
             if (self::$transport !== null) {
                 (self::$transport)($payload, $endpoint);
                 return;
@@ -365,6 +379,11 @@ final class TelemetryHook
             return $lower;
         }
         $aliases = [
+            'ip already blocklisted' => 'blocklist',
+            'keyword block' => 'ip_keyword_block',
+            'request body too large' => 'request_shape',
+            'schema_type_mismatch' => 'request_shape',
+            'schema_unexpected_input' => 'request_shape',
             'probe path' => 'ip_keyword_block',
             'rate limit exceeded' => 'rate_limit',
             'flood pattern' => 'rate_limit',

@@ -1,6 +1,30 @@
 <?php
 
+// A comma-separated list from the environment; null when unset, so AIWAF's own default stays.
+$list = static function (string $name): ?array {
+    $value = env($name);
+    if ($value === null || $value === '') {
+        return null;
+    }
+    return array_values(array_filter(array_map('trim', explode(',', (string) $value)), 'strlen'));
+};
+
 return [
+    // The AIWAF_* variables (and DO_NOT_TRACK) as the environment and .env give them now. config:cache keeps them, so
+    // settings not listed below still apply once Laravel stops loading .env.
+    'env' => (static function (): array {
+        $values = [];
+        // Some hosts disable getenv(); Laravel loads this file on every request.
+        foreach ([function_exists('getenv') ? getenv() : [], $_ENV, $_SERVER] as $source) {
+            foreach ((array) $source as $name => $value) {
+                if (is_string($name) && (strncmp($name, 'AIWAF_', 6) === 0 || $name === 'DO_NOT_TRACK')
+                    && is_string($value) && !isset($values[$name])) {
+                    $values[$name] = $value;
+                }
+            }
+        }
+        return $values;
+    })(),
     'profile' => env('AIWAF_PROFILE', 'balanced'),
     // The route policy `aiwaf:init` writes and checks and the middleware loads. Read here so that
     // `config:cache`, which stops Laravel loading .env, keeps it; unset means .aiwaf/paths.json.
@@ -39,6 +63,18 @@ return [
         'enabled' => env('AIWAF_LOGGING_MIDDLEWARE_ENABLED', true),
         'log_dir' => env('AIWAF_LOGGING_MIDDLEWARE_DIR', 'aiwaf_logs'),
         'log_format' => env('AIWAF_LOGGING_MIDDLEWARE_FORMAT', 'combined'),
+    ],
+    'ip_keyword_block' => [
+        'enabled' => env('AIWAF_IP_KEYWORD_BLOCK_ENABLED'),
+        // Learn new probe keywords from the access log when training.
+        'keyword_learning_enabled' => env('AIWAF_KEYWORD_LEARNING_ENABLED'),
+        // Words the app's own paths use: never learned, and not blocked on known routes. Words in
+        // the route manifest count already; list others here, e.g. ['hackathon', 'quarterly'].
+        'allowed_path_keywords' => $list('AIWAF_ALLOWED_PATH_KEYWORDS'),
+        // Words never learned or blocked anywhere.
+        'exempt_keywords' => $list('AIWAF_EXEMPT_KEYWORDS'),
+        // Most keywords one training run learns (10 unless set).
+        'dynamic_top_n' => env('AIWAF_DYNAMIC_TOP_N'),
     ],
     'exempt_paths' => ['/favicon.ico', '/robots.txt', '/health', '/healthz', '/status', '/ping', '/metrics'],
 ];

@@ -315,6 +315,25 @@ class TestLaravelRouteInventory extends TestCase
         $this->assertStringContainsString('api.php', $warnings[0]);
     }
 
+    public function testSingletonResourceRoutesAreDiscovered(): void
+    {
+        $this->write('routes/web.php', "Route::singleton('profile', ProfileController::class);\n"
+            . "Route::singleton('settings', SettingsController::class)->creatable()->only(['show', 'store', 'destroy']);\n"
+            . "Route::apiSingleton('account', AccountController::class)->destroyable();\n"
+            . "Route::apiSingleton('billing', BillingController::class)->only(['show', 'edit']);\n"
+            . "Route::singleton('teams.profile', TeamProfileController::class)->only(['show']);\n"
+            . "Route::singleton('avatar', AvatarController::class, ['creatable' => true, 'only' => ['store', 'show']]);\n");
+        $this->assertSame([
+            '/account' => ['DELETE', 'GET', 'PATCH', 'PUT'],
+            '/avatar' => ['GET', 'POST'],
+            '/billing' => ['GET'],
+            '/profile' => ['GET', 'PATCH', 'PUT'],
+            '/profile/edit' => ['GET'],
+            '/settings' => ['DELETE', 'GET', 'POST'],
+            '/teams/{team}/profile' => ['GET'],
+        ], $this->discovered());
+    }
+
     private function writeApiApp(): string
     {
         $this->write('routes/api.php', "Route::post('/orders', [OrderController::class, 'store']);\n");

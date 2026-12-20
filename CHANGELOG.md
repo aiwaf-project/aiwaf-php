@@ -1,5 +1,158 @@
 # Changelog
 
+## 1.3.0 — 2026-12-18
+
+**Retrain after upgrading.** The feature log now records each client's real burst count (see
+"Anomaly detection" below). A model trained on logs written before this release learned burst
+counts of 1, so retrain once enough new log lines have built up (`AIWAF_MIN_AI_LOGS`, 10,000 by
+default). Older model files still load and score until then.
+
+### Anomaly detection
+
+- **New isolation forest:** training and scoring follow the rules of the Rust engine the other
+  AIWAF packages use, including its sample size, tree depth and score offset. Training rejects
+  empty, ragged or non-numeric rows, and a saved model is checked before it is used. A model that
+  can't be loaded, or that doesn't fit the request's features, skips the anomaly check (logged
+  once per process) instead of failing the request.
+- **Models are decoded once, not on every request:** a loaded model is kept in the process, in an
+  opcache-compiled copy, and in APCu when it's available. `AIWAF_MODEL_CACHE` chooses: `auto`
+  (the default), `apcu` or `off`. Compiled copies go in a folder only this user can read, under
+  the system temp folder; a copy is replaced when the model file changes, and copies of deleted
+  models are removed.
+- **Anomalies are decided by the model's learned cutoff,** as in the Python, Node.js and Java
+  packages: training sets it so that `AIWAF_AI_CONTAMINATION` (0.05 by default) of the training
+  traffic falls past it. Before, a fixed score of 0.65 decided, which ordinary traffic almost never
+  reaches: on 400 rows of plain random data, no row scored 0.65, while the learned cutoff flags
+  the 5% that stand out. A request flagged this way is still blocked only if its recent behavior
+  looks like an attack, as before. Setting `AIWAF_AI_ANOMALY_THRESHOLD` (or
+  `Config::$aiAnomalyThreshold`) keeps a fixed threshold. That setting had no effect on requests
+  before, because the code default overrode it; it now applies. Models trained before 1.3.0 have
+  no learned cutoff and keep using 0.65.
+- **Training judges only new log lines and never blocks exempt IPs,** as in the Python package. A
+  run remembers how far through the log it judged, in a file beside the model so it lasts across
+  reboots, and the next run only blocks for lines after that, so an IP an admin unblocks isn't
+  blocked again for the same traffic. Training used to judge the whole log every run, and it could
+  blocklist IPs in `AIWAF_EXEMPT_IPS`.
+- **`AIWAF_ENABLE_IP_BLOCKING=false` adds no IPs to the blocklist,** at request time or in
+  training, as in the Python package. Matching requests are still refused.
+- **Training follows the Python package's settings and defaults:** `AIWAF_AI_N_ESTIMATORS`
+  (100), `AIWAF_AI_MAX_SAMPLES` (`auto`: up to 256 rows per tree), `AIWAF_AI_CONTAMINATION`
+  (0.05), `AIWAF_AI_MAX_FEATURES` (1.0), `AIWAF_AI_BOOTSTRAP` (false) and `AIWAF_AI_RANDOM_STATE`
+  (42). Training used 200 trees of 32 rows, with no way to change them. An invalid value is logged
+  and its default used.
+- **Feature log burst counts are correct:** the request logger counted each request as a burst of
+  one, because it didn't read the stored request history that request-time scoring reads. Training
+  data now matches what requests are scored with.
+- **Legacy models are scored with the full Euler constant** (0.5772156649015329, not 0.5772), as
+  in the other packages. A one-row legacy model scores 0.5 instead of failing.
+
+### Request history
+
+- **One file per client, in a private folder:** recent requests were kept in one shared JSON file
+  in the system temp folder, rewritten on every request, so the cost grew with the number of
+  clients (about 4 ms a request at 1,000 clients) and concurrent requests could lose each other's
+  entries. Each client now has its own locked file, in a folder only this user can read
+  (`AIWAF_REQUEST_HISTORY_FILE` still sets the location). A request costs about 0.08 ms with
+  50 or 50,000 clients, and concurrent requests keep every entry. Idle clients' files are removed
+  at most once per window, and the old shared file is deleted if this user owns it. Its
+  history isn't carried over, so the first window after upgrading starts empty.
+- **A failed write keeps the previous entries:** on a full disk, a client's history is put back as
+  it was instead of being left empty.
+- **The 10,000-line check is remembered:** the request-time check that the access log has enough
+  lines for the anomaly model now remembers a passed count while the log isn't rotated or
+  truncated, instead of reading the log on every request. A request costs about 0.7 ms, from
+  2.3 ms.
+
+### Keyword checks
+
+- **`AIWAF_ALLOWED_PATH_KEYWORDS` and `AIWAF_EXEMPT_KEYWORDS`** (comma-separated), as in the
+  Python and Node.js packages. Allowed words, and the words in your own routes (from the route
+  manifest and known paths), are never learned as attack keywords and aren't treated as
+  suspicious in unknown paths: `/hackathon-2026` was blocked because "hackathon" contains
+  "hack", and now passes when the app has a `/hackathon` route. Exempt words are never learned or
+  blocked anywhere.
+
+- **Training skips the app's own words too:** keyword learning in training never learns allowed
+  or exempt words, or words from your routes, and it removes allowed and exempt words that earlier
+  runs learned. `AIWAF_DYNAMIC_TOP_N` sets how many keywords one run learns (10, as before).
+
+- **Laravel's `config/aiwaf.php` has an `ip_keyword_block` section** (`enabled`,
+  `keyword_learning_enabled`, `allowed_path_keywords`, `exempt_keywords`, `dynamic_top_n`), read
+  from the same environment variables, so they still apply after `php artisan config:cache`. Lists
+  inside a section of the Laravel config now replace AIWAF's list instead of merging with it item
+  by item, and a section with nothing set keeps AIWAF's defaults. Apps that published the config
+  before 1.3.0 get the new section from the package unless their copy has its own
+  `ip_keyword_block`.
+
+### Settings in Laravel and Symfony
+
+- **Symfony apps read AIWAF settings from `.env`.** Symfony's Dotenv puts `.env` values in `$_ENV`
+  and `$_SERVER` but, since Symfony 5, not in the process environment, so `AIWAF_*` values set only
+  in `.env` were ignored. AIWAF now reads `$_ENV` and `$_SERVER` after `getenv()`, except for a
+  variable the process started with and that was cleared since with `putenv()`.
+
+- **AIWAF's files no longer land in `public/`.** Relative values of `AIWAF_RESOURCE_DIR` (blocklist,
+  model), `AIWAF_DATA_DIR`, `AIWAF_FEATURE_LOG`, `AIWAF_ACCESS_LOG`, `AIWAF_REQUEST_HISTORY_FILE`,
+  `AIWAF_MODEL_PATH` and `AIWAF_LOGGING_MIDDLEWARE_DIR` (default `aiwaf_logs`) were relative to the
+  working folder, which under PHP-FPM is usually `public/`: the files could be downloaded, and web
+  requests used other copies than Artisan commands. They are now relative to the app's root (the
+  Laravel base path, else the folder holding `vendor/`), in every framework, and so are
+  `AIWAF_STORAGE_FILE_PATH`, `AIWAF_STORAGE_DB_PATH` and `AIWAF_RATE_LIMIT_DB_PATH`. With default
+  settings, Symfony and plain PHP apps under PHP-FPM wrote the access log to `public/aiwaf_logs`.
+  Delete any AIWAF files under `public/`, such as `public/aiwaf_logs`.
+- **WordPress plugins that bundle AIWAF keep its files above the WordPress folder.** The app root
+  was the plugin folder, which the web server serves, so the default `aiwaf_data/` (blocklist,
+  model, logs) could be downloaded. AIWAF now uses `aiwaf_data/` in the folder above WordPress; it
+  must be writable by PHP. Move existing files there, or set `AIWAF_RESOURCE_DIR` and
+  `AIWAF_DATA_DIR` to absolute paths outside the web root.
+- **Hosts that disable `getenv()` keep working.** AIWAF now reads settings from `$_ENV` and
+  `$_SERVER` there, and loading it no longer calls `getenv()` when it is disabled.
+- **An empty number, switch or JSON setting counts as unset.** `AIWAF_RATE_MAX_REQUESTS=` used to
+  mean a limit of 0; it now keeps the default. An empty list, such as `AIWAF_HEADER_EXEMPT_PATHS=`,
+  still clears the list.
+- **Settings work after `php artisan config:cache`.** Laravel stops loading `.env` then, so AIWAF
+  settings that aren't in `config/aiwaf.php` were ignored, and the strict profile halved rate
+  limits you had set. The config now keeps every `AIWAF_*` variable and `DO_NOT_TRACK`, and
+  every place AIWAF reads one uses those where the environment has none: training's
+  `AIWAF_ACCESS_LOG`, the resource and data folders, trusted proxies, telemetry opt-outs and the rest. A published copy of the config gets this from the package, unless
+  the copy has its own `env` entry.
+- **String values from the Laravel config are read like their variables.** Laravel's `env()`
+  turns only `true` and `false` into booleans, so `AIWAF_RATE_LIMITING_ENABLED=off` (or `no`, `0`)
+  left rate limiting on, and numbers stayed strings, which `aiwaf:diagnose` reported as invalid.
+
+### Blocklist
+
+- **Optional request details with each block:** with `AIWAF_BLOCKLIST_STORE_EXTENDED_INFO=true`,
+  a block also saves the request's headers, query string and host, as the Python package does.
+  Headers and query values whose names look like credentials (`Authorization`, `Cookie`, or names
+  containing `token`, `key`, `secret`, `password`, `session`, `jwt`, ...) are always saved as
+  `[redacted]`; `AIWAF_BLOCKLIST_REDACT_HEADERS` adds more. At most 50 headers are kept
+  (`AIWAF_BLOCKLIST_MAX_HEADERS`), and values are cut at 512 characters
+  (`AIWAF_BLOCKLIST_MAX_HEADER_VALUE_LENGTH`). Off by default.
+
+### Route manifests (`init`)
+
+- **Uploads are inputs:** `$_FILES['field']` reads are recorded as body inputs. Reading
+  `tmp_name`, `size` or `error`, which PHP sets itself, records the field without treating it as
+  client text.
+- **Laravel singleton resources:** `Route::singleton()` and `Route::apiSingleton()` routes,
+  including nested ones, `creatable()`, `destroyable()`, `only` and `except`, are read from route
+  files.
+
+### Telemetry
+
+- **`DO_NOT_TRACK=1` or `AIWAF_TELEMETRY=off` turns telemetry off,** even when consent was saved,
+  as in the other packages. `AIWAF_TELEMETRY=on` turns it on.
+- **Every block is counted under its rule:** a request from an already-blocklisted IP counts as
+  `blocklist`, learned-keyword blocks as `ip_keyword_block`, and oversized bodies and schema
+  blocks as `request_shape`. These were dropped before.
+- **Monitor mode counts what it would have blocked,** under the `monitor` mode.
+
+### Testing
+
+- CI runs with APCu and opcache enabled, so the model cache's APCu and compiled-copy paths are
+  tested.
+
 ## 1.2.1 — Apache 2.0
 
 **License change:** this release is licensed under the Apache License, Version 2.0 (see

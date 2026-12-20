@@ -167,7 +167,7 @@ final class LogAnalyzer
     {
         $resolved = $modelPath;
         if ($resolved === null || $resolved === '') {
-            $env = getenv('AIWAF_MODEL_PATH');
+            $env = \AIWAF\Core\Env::path('AIWAF_MODEL_PATH');
             $resolved = ($env !== false && trim($env) !== '')
                 ? trim($env)
                 : Paths::resource('forest_model.json');
