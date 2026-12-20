@@ -214,6 +214,17 @@ class Config
         }
         // As new RuntimeConfig($overrides, null, true), with Laravel's kept values as a fallback.
         $config = new RuntimeConfig();
+        $configFile = \AIWAF\Core\Env::process('AIWAF_CONFIG_FILE');
+        if ($configFile === false && isset($laravelEnv['AIWAF_CONFIG_FILE'])) {
+            $configFile = $laravelEnv['AIWAF_CONFIG_FILE'];
+        }
+        if (is_string($configFile) && trim($configFile) !== '') {
+            $resolvedFile = trim($configFile);
+            if (!\AIWAF\Core\PathManifest::isAbsolutePath($resolvedFile)) {
+                $resolvedFile = rtrim(\AIWAF\Core\Paths::appRoot(), '/\\') . '/' . $resolvedFile;
+            }
+            $config->loadFromFile($resolvedFile);
+        }
         $config->loadFromEnvironment($laravelEnv);
         $config->update($overrides);
         // Laravel's config/aiwaf.php (merged by AiwafServiceProvider), set value by value. Lists,
@@ -245,7 +256,7 @@ class Config
                 $config->set('rate_limiting.flood_threshold', max(2, intdiv((int) $config->get('rate_limiting.flood_threshold', 40), 2)));
             }
             if (!$envSet('AIWAF_UUID_TAMPER_ENABLED')) $config->set('uuid_tamper.enabled', true);
-            if (!$envSet('AIWAF_HEADER_VALIDATION_ENABLED')) $config->set('header_validation.enabled', true);
+            if (!$envSet('AIWAF_HEADER_VALIDATION_ENABLED') && !$envSet('AIWAF_HEADER_VALIDATION')) $config->set('header_validation.enabled', true);
             if (!$envSet('AIWAF_SQL_INJECTION_MODE')) $config->set('ip_keyword_block.sql_injection_mode', 'block');
             if (!$envSet('AIWAF_INJECTION_RISK_MODE')) $config->set('injection_risk.mode', 'block');
         }

@@ -342,7 +342,8 @@ class AIWAF
             }
         }
 
-        if (!$ipExempt && !$pathExempt) {
+        $methodPolicyEnabled = (bool) $runtimeConfig->get('method_validation.enabled', true);
+        if (!$ipExempt && !$pathExempt && $methodPolicyEnabled && $shouldRun('method_validation')) {
             $allowedMethods = array_map('strtoupper', (array) $runtimeConfig->get('method_validation.allowed_methods', []));
             if ($allowedMethods !== [] && !in_array($routedMethod, $allowedMethods, true)) {
                 self::deny($ip, 'Method not allowed', 405, false, $runtimeConfig, 'method_validation');
@@ -1191,6 +1192,15 @@ class AIWAF
 
     private static function shouldApplyMiddlewareForPath(string $path, string $middlewareName, RuntimeConfig $runtimeConfig): bool
     {
+        $disabled = (array) $runtimeConfig->get('disabled_middlewares', []);
+        if ($disabled !== []) {
+            $normalizedDisabled = array_map(static function ($name): string {
+                return strtolower(trim((string) $name));
+            }, $disabled);
+            if (in_array(strtolower($middlewareName), $normalizedDisabled, true)) {
+                return false;
+            }
+        }
         $enabled = (array) $runtimeConfig->get('middlewares', []);
         if ($enabled !== []) {
             $normalized = array_map(static function ($name): string {
@@ -1536,7 +1546,9 @@ class AIWAF
         $minAiLogsRaw = \AIWAF\Core\Env::get('AIWAF_MIN_AI_LOGS');
         $minAiLogsConfigured = $minAiLogsRaw === false ? $hardMinAiLogs : max(1, (int) $minAiLogsRaw);
         $minAiLogs = max($hardMinAiLogs, $minAiLogsConfigured);
-        $forceAi = $forceAi || filter_var(\AIWAF\Core\Env::get('AIWAF_FORCE_AI_TRAINING'), FILTER_VALIDATE_BOOLEAN);
+        $forceAi = $forceAi
+            || filter_var(\AIWAF\Core\Env::get('AIWAF_FORCE_AI_TRAINING'), FILTER_VALIDATE_BOOLEAN)
+            || filter_var(\AIWAF\Core\Env::get('AIWAF_FORCE_AI'), FILTER_VALIDATE_BOOLEAN);
         if ($disableAi || (!$forceAi && count($parsed) < $minAiLogs) || $features === []) {
             self::recordTrainingTelemetry($telemetry, 'completed-keyword-only');
             return;

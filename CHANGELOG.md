@@ -80,6 +80,11 @@
   `AIWAF::extractUuidCandidate()`, and `PathManifest::routeMethods()` route through `RegexGuard`;
   and `tests/TestCrossRuntimeParity.php` verifies Python-written `training_evidence.json` replay,
   portable `model_state` scoring, and round-trip serialization.
+- **Final 6 Python settings & monorepo drift CI:** added `AIWAF_HEADER_VALIDATION`,
+  `AIWAF_METHOD_POLICY_ENABLED`, `AIWAF_DISABLE_MIDDLEWARES`, `AIWAF_CONFIG_FILE`,
+  `AIWAF_FORCE_AI`, and `AIWAF_ALLOW_CUSTOM_MODEL_PATH`, and added the `monorepo-drift` job to
+  `.github/workflows/verification.yml` to run `tools/check_fixtures.php --monorepo=.monorepo`
+  weekly and on fixture/RCE changes.
 
 ## 1.3.0 — 2026-12-18
 

@@ -33,5 +33,11 @@
   {"env": "AIWAF_LOG_DIR", "value": "logs/aiwaf", "key": "logging_middleware.log_dir", "expected": "logs/aiwaf"},
   {"env": "AIWAF_LOG_FORMAT", "value": "json", "key": "logging_middleware.log_format", "expected": "json"},
   {"env": "AIWAF_CAPTURE_EXTENDED_REQUEST_INFO", "value": "true", "key": "blacklist.store_extended_info", "expected": true},
-  {"env": "AIWAF_EXTENDED_REQUEST_INFO_REDACT_HEADERS", "value": "X-Secret,X-Token", "key": "blacklist.redact_headers", "expected": ["X-Secret", "X-Token"]}
+  {"env": "AIWAF_EXTENDED_REQUEST_INFO_REDACT_HEADERS", "value": "X-Secret,X-Token", "key": "blacklist.redact_headers", "expected": ["X-Secret", "X-Token"]},
+  {"env": "AIWAF_HEADER_VALIDATION", "value": "false", "key": "header_validation.enabled", "expected": false},
+  {"env": "AIWAF_METHOD_POLICY_ENABLED", "value": "false", "key": "method_validation.enabled", "expected": false},
+  {"env": "AIWAF_DISABLE_MIDDLEWARES", "value": "header_validation,geo_block", "key": "disabled_middlewares", "expected": ["header_validation", "geo_block"]},
+  {"env": "AIWAF_CONFIG_FILE", "value": "config/aiwaf.json", "key": "config_file", "expected": "config/aiwaf.json"},
+  {"env": "AIWAF_FORCE_AI", "value": "true", "key": "ai_anomaly.force_ai", "expected": true},
+  {"env": "AIWAF_ALLOW_CUSTOM_MODEL_PATH", "value": "true", "key": "ai_anomaly.allow_custom_model_path", "expected": true}
 ]

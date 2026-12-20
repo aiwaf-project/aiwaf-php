@@ -264,4 +264,38 @@ final class TestPhaseFourParity extends TestCase
             ini_set('pcre.backtrack_limit', (string) $previous);
         }
     }
+
+    public function testConfigFileAndDisableMiddlewaresAndMethodPolicySettings(): void
+    {
+        $tmpFile = tempnam(sys_get_temp_dir(), 'aiwaf_cfg_') . '.json';
+        file_put_contents($tmpFile, json_encode([
+            'rate_limiting' => ['max_requests' => 42],
+            'method_validation' => ['enabled' => false],
+            'disabled_middlewares' => ['header_validation'],
+        ]));
+        $prevFile = getenv('AIWAF_CONFIG_FILE');
+        $prevRate = getenv('AIWAF_RATE_MAX');
+        try {
+            putenv('AIWAF_CONFIG_FILE=' . $tmpFile);
+            putenv('AIWAF_RATE_MAX');
+            $cfg = Config::toRuntimeConfig();
+            self::assertSame(42, $cfg->get('rate_limiting.max_requests'));
+            self::assertFalse($cfg->get('method_validation.enabled'));
+            self::assertSame(['header_validation'], $cfg->get('disabled_middlewares'));
+
+            // Environment variables still override values from AIWAF_CONFIG_FILE.
+            putenv('AIWAF_RATE_MAX=99');
+            $override = Config::toRuntimeConfig();
+            self::assertSame(99, $override->get('rate_limiting.max_requests'));
+
+            $shouldApply = new ReflectionMethod(\AIWAF\AIWAF::class, 'shouldApplyMiddlewareForPath');
+            $shouldApply->setAccessible(true);
+            self::assertFalse($shouldApply->invoke(null, '/home', 'header_validation', $cfg));
+            self::assertTrue($shouldApply->invoke(null, '/home', 'rate_limiting', $cfg));
+        } finally {
+            @unlink($tmpFile);
+            putenv($prevFile === false ? 'AIWAF_CONFIG_FILE' : 'AIWAF_CONFIG_FILE=' . $prevFile);
+            putenv($prevRate === false ? 'AIWAF_RATE_MAX' : 'AIWAF_RATE_MAX=' . $prevRate);
+        }
+    }
 }

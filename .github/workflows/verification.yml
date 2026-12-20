@@ -6,6 +6,8 @@ on:
       - 'src/Core/Sql*.php'
       - 'src/Core/Rce*.php'
       - 'src/Core/RouteRisks.php'
+      - 'tests/fixtures/**'
+      - 'tools/check_fixtures.php'
       - 'tools/sql_benchmark.php'
       - 'fuzz/**'
   schedule:
@@ -13,6 +15,27 @@ on:
   workflow_dispatch:
 
 jobs:
+  monorepo-drift:
+    name: Monorepo Fixture & RCE Rule Drift
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout aiwaf monorepo
+        uses: actions/checkout@v4
+        with:
+          repository: aayushgauba/aiwaf
+          path: .monorepo
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Compare fixtures and RCE rules with monorepo
+        run: php tools/check_fixtures.php --monorepo=.monorepo
+
   sql-benchmark:
     name: SQL Benchmark (libinjection + CRS 942)
     runs-on: ubuntu-latest
