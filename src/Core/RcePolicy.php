@@ -29,8 +29,8 @@ final class RcePolicy
 
     public static function classify(string $value): ?string
     {
-        if (preg_match('/(?:^|[&\[]|name=[\'"])__proto__(?:[\[\]]|\.|[\'"]\s*:)/i', $value) === 1
-            || preg_match('/(?:^|&)constructor(?:\.|%2e|\[)prototype(?:\.|%2e|\[|=)/i', $value) === 1) {
+        if (RegexGuard::match('/(?:^|[&\[]|name=[\'"])__proto__(?:[\[\]]|\.|[\'"]\s*:)/i', $value) === 1
+            || RegexGuard::match('/(?:^|&)constructor(?:\.|%2e|\[)prototype(?:\.|%2e|\[|=)/i', $value) === 1) {
             return 'rce_prototype_pollution';
         }
         $json = json_decode($value, true);
@@ -84,7 +84,7 @@ final class RcePolicy
                 continue;
             }
             foreach ($patterns as $pattern) {
-                if (preg_match($pattern, $text) === 1) {
+                if (RegexGuard::match($pattern, $text) === 1) {
                     return $rule;
                 }
             }
@@ -265,7 +265,7 @@ final class RcePolicy
         }
         foreach (self::patterns() as $rule => $patterns) {
             foreach ($patterns as $pattern) {
-                if (preg_match($pattern, $text) === 1) {
+                if (RegexGuard::match($pattern, $text) === 1) {
                     return $rule;
                 }
             }
@@ -525,14 +525,14 @@ final class RcePolicy
             return false;
         }
         for ($i = 0; $i < 8; $i++) {
-            $next = preg_replace('/\$\{(?:(?:lower|upper)\s*:|[^${}]*?:-)([^${}]*)\}/i', '$1', $value);
-            $next = preg_replace('/\$\{\s*date\s*:\s*\'([^\']*)\'\s*\}/i', '$1', (string) $next);
-            if ($next === $value || $next === null) {
+            $next = RegexGuard::replace('/\$\{(?:(?:lower|upper)\s*:|[^${}]*?:-)([^${}]*)\}/i', '$1', $value);
+            $next = RegexGuard::replace('/\$\{\s*date\s*:\s*\'([^\']*)\'\s*\}/i', '$1', (string) $next);
+            if ($next === $value) {
                 break;
             }
             $value = $next;
         }
-        return preg_match('/\$\{\s*jndi\s*:\s*(?:ldaps?|rmi|dns|iiop|corba|nis|nds|https?)\s*:/i', $value) === 1;
+        return RegexGuard::match('/\$\{\s*jndi\s*:\s*(?:ldaps?|rmi|dns|iiop|corba|nis|nds|https?)\s*:/i', $value) === 1;
     }
 
     private static function mbTake(string $value, int $maxChars): string

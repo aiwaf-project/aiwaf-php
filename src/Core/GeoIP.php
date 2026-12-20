@@ -6,14 +6,19 @@ namespace AIWAF\Core;
 
 final class GeoIP
 {
+    private static array $cache = [];
     /**
      * Best-effort country-code lookup using MaxMind DB reader if available.
      */
-    public static function lookupCountry(string $ip, ?string $dbPath = null): ?string
+    public static function lookupCountry(string $ip, ?string $dbPath = null, int $cacheSeconds = 3600, string $cachePrefix = 'aiwaf:geo:'): ?string
     {
         $resolvedDbPath = self::resolveDbPath($dbPath);
         if ($resolvedDbPath === null) {
             return null;
+        }
+        $key = $cachePrefix . $resolvedDbPath . ':' . $ip;
+        if ($cacheSeconds > 0 && isset(self::$cache[$key]) && self::$cache[$key][0] > time()) {
+            return self::$cache[$key][1];
         }
 
         try {
@@ -32,7 +37,14 @@ final class GeoIP
             }
 
             $code = self::extractCountryCode($raw);
-            return $code !== '' ? strtoupper($code) : null;
+            $country = $code !== '' ? strtoupper($code) : null;
+            if ($cacheSeconds > 0) {
+                if (count(self::$cache) >= 4096) {
+                    array_shift(self::$cache);
+                }
+                self::$cache[$key] = [time() + $cacheSeconds, $country];
+            }
+            return $country;
         } catch (\Throwable $e) {
             return null;
         }

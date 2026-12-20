@@ -32,6 +32,7 @@ class AIWAF
      */
     private static array $lastTrainingTelemetry = [];
     private static bool $rateLimiterConfigured = false;
+    private static bool $rateLimiterUnavailable = false;
     private static bool $monitorMode = false;
     private static bool $shutdownRegistered = false;
 
@@ -93,6 +94,16 @@ class AIWAF
     }
 
     public static function protect(bool $authenticated = false, ?array $routeMethods = null, array $routeOptions = [])
+    {
+        try {
+            return self::protectInner($authenticated, $routeMethods, $routeOptions);
+        } catch (\AIWAF\Core\RegexFailure $error) {
+            self::unavailable($error->getMessage());
+            return null;
+        }
+    }
+
+    private static function protectInner(bool $authenticated, ?array $routeMethods, array $routeOptions)
     {
         $runtimeConfig = Config::toRuntimeConfig();
         \AIWAF\Core\StorageBackend::setActiveConfig($runtimeConfig);
@@ -319,6 +330,10 @@ class AIWAF
         }
 
         if (!$ipExempt && !$pathExempt) {
+            $allowedMethods = array_map('strtoupper', (array) $runtimeConfig->get('method_validation.allowed_methods', []));
+            if ($allowedMethods !== [] && !in_array($routedMethod, $allowedMethods, true)) {
+                self::deny($ip, 'Method not allowed', 405, false, $runtimeConfig, 'method_validation');
+            }
             $resolvedMethods = $routeMethods ?? ($manifestRoutes !== [] ? \AIWAF\Core\PathManifest::routeMethods($manifestRoutes, $path) : null);
             if (is_array($resolvedMethods) && $resolvedMethods !== []) {
                 $acceptsGet = in_array('GET', $resolvedMethods, true);
@@ -388,7 +403,9 @@ class AIWAF
         }
 
         if (!$ipExempt && $geoBlockEnabled && $shouldRun('geo_block')) {
-            $countryCode = GeoIP::lookupCountry($ip);
+            $countryCode = GeoIP::lookupCountry($ip, null,
+                (int) $runtimeConfig->get('geo_block.cache_seconds', 3600),
+                (string) $runtimeConfig->get('geo_block.cache_prefix', 'aiwaf:geo:'));
             if ($countryCode !== null && $countryCode !== '') {
                 $dynamicCountries = \AIWAF\Core\StorageBackend::resolve($runtimeConfig)->readGeoBlockedCountries();
                 $geoDecision = \AIWAF\Core\GeoPolicy::evaluate(
@@ -486,10 +503,12 @@ class AIWAF
             $keyMode = strtolower((string) $runtimeConfig->get('rate_limiting.key_mode', 'ip_path'));
             $rateKey = \AIWAF\Core\RateLimitPolicy::key($ip, $path, $keyMode);
             $rateCount = 0;
-            try {
-                $rateCount = RateLimiter::count($rateKey, $windowSeconds);
-            } catch (\Throwable $e) {
-                self::unavailable('Rate limiting check failed: ' . $e->getMessage());
+            if (!self::$rateLimiterUnavailable) {
+                try {
+                    $rateCount = RateLimiter::count($rateKey, $windowSeconds);
+                } catch (\Throwable $e) {
+                    self::rateLimitUnavailable($runtimeConfig, 'Rate limiting check failed: ' . $e->getMessage());
+                }
             }
             $rateAction = \AIWAF\Core\RateLimitPolicy::action($rateCount, $maxRequests, $floodThreshold);
             if ($rateAction === 'flood_block') {
@@ -676,17 +695,7 @@ class AIWAF
     {
         $backend = strtolower((string) $runtimeConfig->get('honeypot.backend', 'file'));
         if ($backend === 'redis' && class_exists(\Redis::class)) {
-            $redis = new \Redis();
-            $host = (string) $runtimeConfig->get('rate_limiting.redis.host', '127.0.0.1');
-            $port = (int) $runtimeConfig->get('rate_limiting.redis.port', 6379);
-            $timeout = (float) $runtimeConfig->get('rate_limiting.redis.timeout', 1.5);
-            if ($redis->connect($host, $port, $timeout)) {
-                $password = $runtimeConfig->get('rate_limiting.redis.password', null);
-                if (is_string($password) && $password !== '') {
-                    $redis->auth($password);
-                }
-                return \AIWAF\Core\HoneypotCache::fromRedis($redis);
-            }
+            return \AIWAF\Core\HoneypotCache::fromRedis(\AIWAF\Core\RedisConnection::connect($runtimeConfig));
         }
         if ($backend === 'apcu' && function_exists('apcu_enabled') && apcu_enabled()) {
             return \AIWAF\Core\HoneypotCache::fromApcu();
@@ -962,6 +971,7 @@ class AIWAF
 
     private static function configureRateLimiter(RuntimeConfig $runtimeConfig): void
     {
+        self::$rateLimiterUnavailable = false;
         if (self::$rateLimiterConfigured || RateLimiter::hasDriver()) {
             self::$rateLimiterConfigured = true;
             return;
@@ -991,26 +1001,8 @@ class AIWAF
             }
 
             if ($backend === 'redis') {
-                if (!class_exists(\Redis::class)) {
-                    throw new \RuntimeException('Redis extension is unavailable.');
-                } else {
-                    $host = (string) $runtimeConfig->get('rate_limiting.redis.host', '127.0.0.1');
-                    $port = (int) $runtimeConfig->get('rate_limiting.redis.port', 6379);
-                    $timeout = (float) $runtimeConfig->get('rate_limiting.redis.timeout', 1.5);
-                    $password = $runtimeConfig->get('rate_limiting.redis.password', null);
-                    $database = (int) $runtimeConfig->get('rate_limiting.redis.database', 0);
-
-                    $redis = new \Redis();
-                    $connected = $redis->connect($host, $port, $timeout);
-                    if (!$connected) {
-                        throw new \RuntimeException('Unable to connect to Redis for rate limiting.');
-                    }
-                    if (is_string($password) && $password !== '') {
-                        $redis->auth($password);
-                    }
-                    if ($database > 0) {
-                        $redis->select($database);
-                    }
+                {
+                    $redis = \AIWAF\Core\RedisConnection::connect($runtimeConfig);
                     RateLimiter::init(new \AIWAF\RateLimit\RedisSlidingDriver($redis));
                     self::$rateLimiterConfigured = true;
                     return;
@@ -1027,7 +1019,11 @@ class AIWAF
                 }
             }
         } catch (\Throwable $e) {
-            self::unavailable('Rate limiting backend init failed (' . $backend . '): ' . $e->getMessage());
+            self::rateLimitUnavailable($runtimeConfig, 'Rate limiting backend init failed (' . $backend . '): ' . $e->getMessage());
+            if ((string) $runtimeConfig->get('rate_limiting.failure_mode', 'closed') === 'open') {
+                self::$rateLimiterUnavailable = true;
+                return;
+            }
             $backend = 'memory'; // Monitor profile only: unavailable() has already exited otherwise.
         }
 
@@ -1037,6 +1033,15 @@ class AIWAF
         // `aiwaf diagnose` warns about the memory backend (Telemetry::warnings): its counts are per process.
         RateLimiter::initAdapter(new InMemoryAdapter());
         self::$rateLimiterConfigured = true;
+    }
+
+    private static function rateLimitUnavailable(RuntimeConfig $runtimeConfig, string $reason): void
+    {
+        if ((string) $runtimeConfig->get('rate_limiting.failure_mode', 'closed') === 'open') {
+            Utils::log($reason . ' (fail open)');
+            return;
+        }
+        self::unavailable($reason);
     }
 
     private static function extractRequestFeatures(bool $pathKnown = false, ?string $ip = null, array $history = []): array
@@ -1149,6 +1154,15 @@ class AIWAF
 
     private static function shouldApplyMiddlewareForPath(string $path, string $middlewareName, RuntimeConfig $runtimeConfig): bool
     {
+        $enabled = (array) $runtimeConfig->get('middlewares', []);
+        if ($enabled !== []) {
+            $normalized = array_map(static function ($name): string {
+                return strtolower(trim((string) $name));
+            }, $enabled);
+            if (!in_array(strtolower($middlewareName), $normalized, true)) {
+                return false;
+            }
+        }
         if (self::$middlewareDecisionResolver !== null) {
             try {
                 $decision = call_user_func(self::$middlewareDecisionResolver, $middlewareName, $path, $_SERVER);

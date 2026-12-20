@@ -56,7 +56,13 @@ final class InputSources
         foreach (self::SETTINGS as $kind => [$env]) {
             $path = trim((string) ($paths[$kind] ?? ''));
             if ($path === '') {
-                $path = trim((string) \AIWAF\Core\Env::get($env));
+                $alias = $kind === 'openapi' ? 'AIWAF_OPENAPI_SPEC' : ($kind === 'recorded' ? 'AIWAF_OBSERVED_INPUTS' : null);
+                $path = trim((string) ($alias === null ? '' : \AIWAF\Core\Env::get($alias)));
+                if ($path !== '' && trim((string) \AIWAF\Core\Env::get($env)) === '') {
+                    $env = $alias;
+                } else {
+                    $path = trim((string) \AIWAF\Core\Env::get($env));
+                }
             }
             $configured = $path !== '';
             if (!$configured && $kind === 'recorded') {

@@ -55,8 +55,8 @@ final class SqlTokenizer
 
     public static function clean(string $value): string
     {
-        $text = preg_replace('/\/\*!\d{0,6}(.*?)\*\//s', ' $1 ', $value) ?? $value;
-        $text = preg_replace('/\/\*.*?\*\//s', ' ', $text) ?? $text;
+        $text = RegexGuard::replace('/\/\*!\d{0,6}(.*?)\*\//s', ' $1 ', $value);
+        $text = RegexGuard::replace('/\/\*.*?\*\//s', ' ', $text);
         $text = str_replace(
             [
                 "\0", "\t", "\n", "\r", "\x0b", "\x0c",
@@ -260,7 +260,7 @@ final class SqlTokenizer
 
     private static function plainWord(string $value): bool
     {
-        return $value !== '' && preg_match('/^[A-Za-z0-9_.@]+$/', $value) === 1;
+        return $value !== '' && RegexGuard::match('/^[A-Za-z0-9_.@]+$/', $value) === 1;
     }
 
     private static function sqlOnlyName(string $text): bool
@@ -291,12 +291,12 @@ final class SqlTokenizer
                 . '|^\$(?:ne|eq|gt|gte|lt|lte|in|nin|regex|where|exists|not|nor|or|and|expr|elemMatch|size|type|all|mod|text|function|accumulator)$'
                 . '~';
         }
-        return preg_match($pattern, $text) === 1;
+        return RegexGuard::match($pattern, $text) === 1;
     }
 
     private static function sleepCall(string $text): bool
     {
-        if (preg_match_all('/(await\s+|[.\w])?sleep\(\s*(\d+)(\s*\))?/i', $text, $matches, PREG_SET_ORDER) < 1) {
+        if (RegexGuard::matchAll('/(await\s+|[.\w])?sleep\(\s*(\d+)(\s*\))?/i', $text, $matches, PREG_SET_ORDER) < 1) {
             return false;
         }
         $trimmedLen = strlen(trim($text));
@@ -313,7 +313,7 @@ final class SqlTokenizer
 
     private static function postgresCast(string $text): bool
     {
-        return preg_match('/::(?:int|integer|bigint|smallint|text|bool|boolean|jsonb?|varchar|numeric|regclass|bytea|float[48]?|double\s+precision)\b/', $text) === 1;
+        return RegexGuard::match('/::(?:int|integer|bigint|smallint|text|bool|boolean|jsonb?|varchar|numeric|regclass|bytea|float[48]?|double\s+precision)\b/', $text) === 1;
     }
 
     private static function commentObfuscation(string $raw): bool
@@ -323,7 +323,7 @@ final class SqlTokenizer
             $kw = 'select|union|from|where|and|or|drop|insert|update|delete|exec|order|group|having|into|values|table';
             $pattern = '~(?i)\b(?:' . $kw . ')/\*|\*/(?:' . $kw . ')\b|/\*!\d{5}|^\s*\d+\s+(?:or|and|xor)\s+/\*~';
         }
-        return preg_match($pattern, $raw) === 1;
+        return RegexGuard::match($pattern, $raw) === 1;
     }
 
     /**
@@ -343,7 +343,7 @@ final class SqlTokenizer
 
     private static function isAlpha(string $c): bool
     {
-        return preg_match('/^\p{L}$/u', $c) === 1;
+        return RegexGuard::match('/^\p{L}$/u', $c) === 1;
     }
 
     private static function isDigit(string $c): bool
@@ -650,7 +650,7 @@ final class SqlTokenizer
                 . '|^\s*alter\s+table\s+\S+\s+(?:add|change|drop|modify|rename)\b'
                 . '|^\s*create\s+table\s+\S+\s*\(~';
         }
-        return preg_match($pattern, $text) === 1;
+        return RegexGuard::match($pattern, $text) === 1;
     }
 
     private static function statementValue(array $tokens): bool

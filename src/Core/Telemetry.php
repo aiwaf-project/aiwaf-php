@@ -53,7 +53,7 @@ final class Telemetry
                 . 'CGI or mod_php no limit is ever reached; set AIWAF_RATE_LIMIT_BACKEND to db, redis or apcu. '
                 . 'It only works in long-running servers such as Swoole, RoadRunner or Octane.';
         }
-        return $warnings;
+        return array_merge($warnings, $config->environmentWarnings());
     }
 
     public static function diagnose(?RuntimeConfig $config = null): array

@@ -4,6 +4,12 @@ namespace AIWAF\Core;
 final class RuntimeConfig
 {
     private array $config;
+    private array $environmentWarnings = [];
+
+    public function environmentWarnings(): array
+    {
+        return $this->environmentWarnings;
+    }
 
     public function __construct(array $overrides = [], ?string $configFile = null, bool $loadFromEnv = false)
     {
@@ -88,6 +94,7 @@ final class RuntimeConfig
     {
         // Read once here rather than per variable through Env::get(): there are about a hundred.
         $fallback = $fallback !== [] ? $fallback : \AIWAF\Config::laravelKeptEnvironment();
+        $seen = [];
         foreach (self::envMappings() as $env => $target) {
             $raw = Env::process($env);
             if ($raw === false) {
@@ -103,7 +110,13 @@ final class RuntimeConfig
                 continue;
             }
 
-            $this->set((string) $path, self::parseEnvValue((string) $raw, (string) $type));
+            $parsed = self::parseEnvValue((string) $raw, (string) $type);
+            if (isset($seen[$path]) && $seen[$path][1] !== $parsed) {
+                $this->environmentWarnings[] = $seen[$path][0] . ' and ' . $env
+                    . ' differ; ' . $env . ' takes precedence.';
+            }
+            $seen[$path] = [$env, $parsed];
+            $this->set((string) $path, $parsed);
         }
     }
 
@@ -136,6 +149,8 @@ final class RuntimeConfig
             'AIWAF_PROFILE' => ['profile', 'string'],
             'AIWAF_PATH_RULES' => ['path_rules', 'json'],
             'AIWAF_PATH_MANIFEST' => ['manifest_path', 'string'],
+            'AIWAF_OPENAPI_SPEC' => ['input_sources.openapi_path', 'string'],
+            'AIWAF_OBSERVED_INPUTS' => ['input_sources.recorded_path', 'string'],
             'AIWAF_ROUTE_SCHEMA_MODE' => ['route_schema.mode', 'string'],
             'AIWAF_STRICT_INPUTS' => ['route_schema.strict_inputs', 'bool'],
             'AIWAF_STRICT_INPUTS_ALLOW' => ['route_schema.allow', 'list'],
@@ -147,6 +162,7 @@ final class RuntimeConfig
             'AIWAF_HEADER_VALIDATION_ENABLED' => ['header_validation.enabled', 'bool'],
             'AIWAF_HEADER_BLOCK_SUSPICIOUS' => ['header_validation.block_suspicious', 'bool'],
             'AIWAF_HEADER_QUALITY_THRESHOLD' => ['header_validation.quality_threshold', 'int'],
+            'AIWAF_HEADER_QUALITY_MIN_SCORE' => ['header_validation.quality_threshold', 'int'],
             'AIWAF_HEADER_EXEMPT_PATHS' => ['header_validation.exempt_paths', 'list'],
             'AIWAF_TRUST_LEGITIMATE_BOTS' => ['header_validation.trust_legitimate_bots', 'bool'],
             'AIWAF_RATE_LIMITING_ENABLED' => ['rate_limiting.enabled', 'bool'],
@@ -154,6 +170,8 @@ final class RuntimeConfig
             'AIWAF_RATE_MAX_REQUESTS' => ['rate_limiting.max_requests', 'int'],
             'AIWAF_RATE_WINDOW_SECONDS' => ['rate_limiting.window_seconds', 'int'],
             'AIWAF_RATE_FLOOD_THRESHOLD' => ['rate_limiting.flood_threshold', 'int'],
+            'AIWAF_RATE_FLOOD' => ['rate_limiting.flood_threshold', 'int'],
+            'AIWAF_RATE_CACHE_FAILURE_MODE' => ['rate_limiting.failure_mode', 'string'],
             'AIWAF_RATE_KEY_MODE' => ['rate_limiting.key_mode', 'string'],
             'AIWAF_RATE_MANIFEST_LIMITS' => ['rate_limiting.manifest_limits', 'string'],
             'AIWAF_RATE_SOFT_BLOCK_BLOCKLIST' => ['rate_limiting.soft_block_blocklist', 'bool'],
@@ -168,11 +186,13 @@ final class RuntimeConfig
             'AIWAF_RATE_LIMIT_REDIS_PASSWORD' => ['rate_limiting.redis.password', 'string'],
             'AIWAF_RATE_LIMIT_REDIS_DATABASE' => ['rate_limiting.redis.database', 'int'],
             'AIWAF_RATE_LIMIT_REDIS_TIMEOUT' => ['rate_limiting.redis.timeout', 'float'],
+            'AIWAF_REDIS_URL' => ['rate_limiting.redis_url', 'string'],
             'AIWAF_IP_KEYWORD_BLOCK_ENABLED' => ['ip_keyword_block.enabled', 'bool'],
             'AIWAF_KEYWORD_LEARNING_ENABLED' => ['ip_keyword_block.keyword_learning_enabled', 'bool'],
             'AIWAF_INJECTION_RISK_MODE' => ['injection_risk.mode', 'string'],
             'AIWAF_HONEYPOT_ENABLED' => ['honeypot.enabled', 'bool'],
             'AIWAF_HONEYPOT_MIN_FORM_TIME' => ['honeypot.min_form_time', 'float'],
+            'AIWAF_MIN_FORM_TIME' => ['honeypot.min_form_time', 'float'],
             'AIWAF_HONEYPOT_MAX_PAGE_TIME' => ['honeypot.max_page_time', 'float'],
             'AIWAF_HONEYPOT_STATE_DIR' => ['honeypot.state_dir', 'string'],
             'AIWAF_HONEYPOT_BACKEND' => ['honeypot.backend', 'string'],
@@ -180,6 +200,10 @@ final class RuntimeConfig
             'AIWAF_GEO_BLOCK_ENABLED' => ['geo_block.enabled', 'bool'],
             'AIWAF_GEO_ALLOW_COUNTRIES' => ['geo_block.allow_countries', 'list'],
             'AIWAF_GEO_BLOCK_COUNTRIES' => ['geo_block.block_countries', 'list'],
+            'AIWAF_GEO_CACHE_SECONDS' => ['geo_block.cache_seconds', 'int'],
+            'AIWAF_GEO_CACHE_PREFIX' => ['geo_block.cache_prefix', 'string'],
+            'AIWAF_ALLOWED_METHODS' => ['method_validation.allowed_methods', 'list'],
+            'AIWAF_MIDDLEWARES' => ['middlewares', 'list'],
             'AIWAF_AI_ANOMALY_ENABLED' => ['ai_anomaly.enabled', 'bool'],
             'AIWAF_UUID_TAMPER_ENABLED' => ['uuid_tamper.enabled', 'bool'],
             'AIWAF_UUID_SCORE_ENABLED' => ['uuid_tamper.score_enabled', 'bool'],
@@ -256,6 +280,9 @@ final class RuntimeConfig
         if (!in_array($this->get('rate_limiting.manifest_limits'), PathRulePolicy::MANIFEST_LIMIT_MODES, true)) {
             $errors[] = 'Invalid AIWAF_RATE_MANIFEST_LIMITS';
         }
+        if (!in_array($this->get('rate_limiting.failure_mode') ?: 'closed', ['open', 'closed'], true)) {
+            $errors[] = 'Invalid AIWAF_RATE_CACHE_FAILURE_MODE';
+        }
         $minFormTime = $this->get('honeypot.min_form_time');
         $maxPageTime = $this->get('honeypot.max_page_time');
         if (!is_numeric($minFormTime) || (float) $minFormTime < 0 || !is_numeric($maxPageTime)
@@ -324,6 +351,9 @@ final class RuntimeConfig
         return [
             'profile' => 'balanced',
             'manifest_path' => PathManifest::DEFAULT_MANIFEST_PATH,
+            'input_sources' => ['openapi_path' => null, 'recorded_path' => null],
+            'middlewares' => [],
+            'method_validation' => ['allowed_methods' => []],
             'route_schema' => ['mode' => 'monitor', 'strict_inputs' => false, 'allow' => [], 'exempt' => []],
             'exempt_paths' => Defaults::EXEMPT_PATHS,
             'rate_limit_per_minute' => 60,
@@ -337,6 +367,7 @@ final class RuntimeConfig
             'keyword_store_path' => Paths::resource('dynamic_keywords.json'),
             'storage' => [
                 'backend' => 'memory',
+                'failure_mode' => 'closed',
                 'file_path' => 'aiwaf_data.json',
                 'db_path' => '',
                 'db_dsn' => '',
@@ -372,6 +403,7 @@ final class RuntimeConfig
                     'database' => 0,
                     'timeout' => 1.5,
                 ],
+                'redis_url' => '',
             ],
             'ip_keyword_block' => [
                 'enabled' => true,
@@ -403,6 +435,8 @@ final class RuntimeConfig
                 'enabled' => false,
                 'allow_countries' => [],
                 'block_countries' => [],
+                'cache_seconds' => 3600,
+                'cache_prefix' => 'aiwaf:geo:',
             ],
             'ai_anomaly' => [
                 'enabled' => true,

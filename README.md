@@ -380,6 +380,8 @@ php bin/aiwaf-detect [--force-ai] [--disable-ai]                          # Stan
 - **Redis** (`RedisAdapter` / `RedisSlidingDriver`): shared multi-node sliding window via `ext-redis`.
 - **Database** (`DbAdapter` / `SqliteSlidingDriver` / `DbDriver`): SQLite or MySQL PDO shared counter table.
 
+Set `AIWAF_REDIS_URL=redis://[:password@]host:6379/0` for a Redis connection, or use `rediss://` for TLS with peer verification. A URL takes precedence over the separate Redis host, port, password and database settings. `AIWAF_RATE_CACHE_FAILURE_MODE=closed` returns 503 when the rate backend cannot run; `open` logs the failure and skips rate limiting for that request.
+
 ```php
 use AIWAF\Adapters\RedisAdapter;
 use AIWAF\RateLimiter;
@@ -468,15 +470,24 @@ Configuration loads in four layers: `RuntimeConfig` defaults -> optional JSON fi
 | `AIWAF_HEADER_VALIDATION_ENABLED` | `header_validation.enabled` | `true` |
 | `AIWAF_RATE_LIMITING_ENABLED` | `rate_limiting.enabled` | `true` |
 | `AIWAF_RATE_LIMIT_BACKEND` | `rate_limiting.backend` (`memory` \| `db` \| `redis` \| `apcu`) | `memory` |
+| `AIWAF_REDIS_URL` | `rate_limiting.redis_url`; accepts `redis://` and `rediss://` | unset |
+| `AIWAF_RATE_CACHE_FAILURE_MODE` | `rate_limiting.failure_mode` (`closed` \| `open`) | `closed` |
 | `AIWAF_RATE_MAX_REQUESTS` / `_WINDOW_SECONDS` / `_FLOOD_THRESHOLD` | Rate & flood thresholds | `20` / `10` / `40` |
+| `AIWAF_RATE_FLOOD` | Alias for `AIWAF_RATE_FLOOD_THRESHOLD` | `40` |
+| `AIWAF_ALLOWED_METHODS` | Global comma-separated method allowlist; empty uses route method policy | empty |
+| `AIWAF_MIDDLEWARES` | Comma-separated runtime checks to run; empty runs the configured checks | empty |
+| `AIWAF_HEADER_QUALITY_MIN_SCORE` | Alias for `AIWAF_HEADER_QUALITY_THRESHOLD` | `3` |
 | `AIWAF_RATE_KEY_MODE` | `rate_limiting.key_mode` (`ip_path` \| `ip`) | `ip_path` |
 | `AIWAF_RATE_MANIFEST_LIMITS` | `rate_limiting.manifest_limits`: how the route manifest's suggested limits combine with the global limit (`tighten` \| `replace` \| `off`) | `tighten` |
 | `AIWAF_RATE_SOFT_BLOCK_BLOCKLIST` | `rate_limiting.soft_block_blocklist` | `false` |
 | `AIWAF_HONEYPOT_ENABLED` | `honeypot.enabled` | `true` |
 | `AIWAF_HONEYPOT_FIELD_NAME` | Honeypot field name rendered and checked | `aiwaf_honeytrap` |
 | `AIWAF_HONEYPOT_MIN_FORM_TIME` / `_MAX_PAGE_TIME` | Form timing bounds (seconds) | `1.0` / `240.0` |
+| `AIWAF_MIN_FORM_TIME` | Alias for `AIWAF_HONEYPOT_MIN_FORM_TIME` | `1.0` |
 | `AIWAF_UUID_TAMPER_ENABLED` / `_SCORE_BLOCK_THRESHOLD` | UUID validation & rolling 404 score threshold | `true` / `5` |
 | `AIWAF_GEO_BLOCK_ENABLED` / `_ALLOW_COUNTRIES` / `_BLOCK_COUNTRIES` | GeoIP country enforcement | `false` / `[]` / `[]` |
+| `AIWAF_GEO_CACHE_SECONDS` / `_PREFIX` | Per-process GeoIP lookup cache duration and key prefix | `3600` / `aiwaf:geo:` |
+| `AIWAF_OPENAPI_SPEC` / `AIWAF_OBSERVED_INPUTS` | Aliases for `AIWAF_OPENAPI_PATH` / `AIWAF_RECORDED_INPUTS_PATH` | unset |
 | `AIWAF_AI_ANOMALY_ENABLED` / `AIWAF_DISABLE_AI` | Isolation Forest gating | `true` / `false` |
 | `AIWAF_AI_ANOMALY_THRESHOLD` | A fixed anomaly score (0–1) above which a request counts as anomalous. Unset, the cutoff the model learned from `AIWAF_AI_CONTAMINATION` decides, as in the other AIWAF packages; models trained before 1.3.0 use 0.65 | unset |
 | `AIWAF_AI_N_ESTIMATORS` / `_MAX_SAMPLES` / `_CONTAMINATION` / `_MAX_FEATURES` / `_BOOTSTRAP` / `_RANDOM_STATE` | Isolation forest training: trees, rows per tree (`auto` = up to 256, a count, or a fraction), the share of training traffic treated as unusual (`auto` or up to 0.5), features per tree, sampling with replacement, seed. An invalid value is logged and its default used | `100` / `auto` / `0.05` / `1.0` / `false` / `42` |

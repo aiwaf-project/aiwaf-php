@@ -245,7 +245,7 @@ final class SqlInjectionPolicy
             $upperKey = strtoupper(str_replace('-', '_', $normName));
             $checked = !(
                 in_array($upperKey, self::UNCHECKED_HEADERS, true)
-                || preg_match('/^(?:SEC_|IF_|CONTENT_|ACCESS_CONTROL_)/', $upperKey) === 1
+                || RegexGuard::match('/^(?:SEC_|IF_|CONTENT_|ACCESS_CONTROL_)/', $upperKey) === 1
                 || strpos($normName, ':') === 0
             );
 
@@ -679,7 +679,7 @@ final class SqlInjectionPolicy
      */
     private static function xmlValues(string $text): array
     {
-        if (preg_match_all('/=\s*"([^"]*)"|=\s*\'([^\']*)\'|>([^<]+)</', $text, $matches, PREG_SET_ORDER) < 1) {
+        if (RegexGuard::matchAll('/=\s*"([^"]*)"|=\s*\'([^\']*)\'|>([^<]+)</', $text, $matches, PREG_SET_ORDER) < 1) {
             return [];
         }
         $values = [];

@@ -327,7 +327,7 @@ final class RouteRisks
     public function setRequestContext(string $host, ?array $matched = null): void
     {
         $host = strtolower(trim($host));
-        $this->requestHost = preg_replace('/:\d+$/', '', $host) ?? $host;
+        $this->requestHost = RegexGuard::replace('/:\d+$/', '', $host);
         $this->matchedRoute = $matched;
         // Notes about the previous request (long-running workers reuse this object).
         $this->staleTemplate = null;
@@ -400,7 +400,7 @@ final class RouteRisks
         } else {
             $host = $this->requestHost;
             $candidates = array_values(array_filter($candidates, static function (array $h) use ($host): bool {
-                return $h['host_pattern'] === null || ($host !== '' && preg_match($h['host_pattern'], $host) === 1);
+                return $h['host_pattern'] === null || ($host !== '' && RegexGuard::match($h['host_pattern'], $host) === 1);
             }));
         }
         $schemaKeys = array_flip(['inputs', 'complete', 'by_method', 'nested', 'method_types', 'location_types']);
@@ -458,16 +458,16 @@ final class RouteRisks
             }
             $name = null;
             $optional = false;
-            if (preg_match('/^(?:<(?:[^:>]+:)?([^>]+)>|\{\*?([^:}]+)(?::[^}]*)?\}|:([^\/?*]+)[?*]?)$/', $segment, $m) === 1) {
+            if (RegexGuard::match('/^(?:<(?:[^:>]+:)?([^>]+)>|\{\*?([^:}]+)(?::[^}]*)?\}|:([^\/?*]+)[?*]?)$/', $segment, $m) === 1) {
                 $name = ($m[1] ?? '') !== '' ? $m[1] : (($m[2] ?? '') !== '' ? $m[2] : ($m[3] ?? ''));
                 // Laravel's optional {id?}, Symfony's {page?1} (a default) and inline requirement
                 // {id<\d+>}: the name is id or page, and a ? segment may be left out.
-                if (preg_match('/^!?([A-Za-z0-9_]+)(?:<[^>]*>)?(\?.*)?$/', $name, $nm) === 1) {
+                if (RegexGuard::match('/^!?([A-Za-z0-9_]+)(?:<[^>]*>)?(\?.*)?$/', $name, $nm) === 1) {
                     $optional = isset($nm[2]);
                     $name = $nm[1];
                 }
             }
-            if (preg_match('/^(?:<path:[^>]+>|\{\*?[^:}]+:(?:path|\.\*|\.\+)\}|\{\*[^}]+\}|:[^\/?*]+\*|\*\*)$/', $segment) === 1) {
+            if (RegexGuard::match('/^(?:<path:[^>]+>|\{\*?[^:}]+:(?:path|\.\*|\.\+)\}|\{\*[^}]+\}|:[^\/?*]+\*|\*\*)$/', $segment) === 1) {
                 $names[] = $name ?? '';
                 $pattern .= '/(.*)';
             } elseif ($segment === '*') {
@@ -872,16 +872,16 @@ final class RouteRisks
             return true;
         }
         if ($kind === 'int') {
-            return preg_match('/^[+-]?[0-9]{1,20}$/', $text) === 1;
+            return RegexGuard::match('/^[+-]?[0-9]{1,20}$/', $text) === 1;
         }
         if ($kind === 'float') {
-            return preg_match('/^[+-]?(?:[0-9]{1,40}\.?[0-9]{0,40}|\.[0-9]{1,40})(?:e[+-]?[0-9]{1,4})?$/i', $text) === 1;
+            return RegexGuard::match('/^[+-]?(?:[0-9]{1,40}\.?[0-9]{0,40}|\.[0-9]{1,40})(?:e[+-]?[0-9]{1,4})?$/i', $text) === 1;
         }
         if ($kind === 'bool') {
             return in_array(strtolower($text), ['true', 'false', '1', '0', 'on', 'off', 'yes', 'no', 't', 'f', 'y', 'n'], true);
         }
         if ($kind === 'uuid') {
-            return preg_match('/^(?:urn:uuid:)?\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i', $text) === 1;
+            return RegexGuard::match('/^(?:urn:uuid:)?\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i', $text) === 1;
         }
         return true;
     }
@@ -911,7 +911,7 @@ final class RouteRisks
         }
         $path = $path !== '' ? $path : '/';
         foreach ($this->routes as $route) {
-            if (preg_match($route['compiled']['pattern'], $path) === 1) {
+            if (RegexGuard::match($route['compiled']['pattern'], $path) === 1) {
                 return $route;
             }
         }
@@ -925,7 +925,7 @@ final class RouteRisks
      */
     public static function templateKey(string $template): string
     {
-        $key = preg_replace('/\{!?([A-Za-z0-9_]+)(?:<[^>]*>)?(?:\?[^}]*)?\}/', '{$1}', $template) ?? $template;
+        $key = RegexGuard::replace('/\{!?([A-Za-z0-9_]+)(?:<[^>]*>)?(?:\?[^}]*)?\}/', '{$1}', $template);
         return Exemptions::normalizePath($key, false);
     }
 
@@ -939,7 +939,7 @@ final class RouteRisks
     private function pathParameters(array $route, string $path): ?array
     {
         $out = [];
-        if (preg_match($route['compiled']['pattern'], $path, $matches, PREG_OFFSET_CAPTURE) === 1) {
+        if (RegexGuard::match($route['compiled']['pattern'], $path, $matches, PREG_OFFSET_CAPTURE) === 1) {
             foreach ($route['compiled']['names'] as $index => $name) {
                 if (isset($matches[$index + 1]) && $matches[$index + 1][1] >= 0 && $matches[$index + 1][0] !== '') {
                     $out[$index] = [$name, $matches[$index + 1][0], $matches[$index + 1][1]];
@@ -968,7 +968,7 @@ final class RouteRisks
             return SqlTokenizer::classifyFields($text);
         }
         foreach (self::sinkRules() as [$ruleSink, $name, $pattern]) {
-            if ($ruleSink === $sink && preg_match($pattern, $text) === 1) {
+            if ($ruleSink === $sink && RegexGuard::match($pattern, $text) === 1) {
                 return $name;
             }
         }
