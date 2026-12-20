@@ -49,6 +49,23 @@
   `AIWAF.php` and `Config.php`, normalized HTTP header names in `HeaderValidation`, and added
   `tests/fixtures/settings_aliases.json`.
 
+### Phase 5: Reach & verification
+
+- **PSR-15 middleware:** added `AIWAF\Frameworks\Psr15\AiwafMiddleware` (implements
+  `Psr\Http\Server\MiddlewareInterface` when `psr/http-server-middleware` is installed) and
+  `BlockResponses::setInterceptor()` so denials become PSR-7 JSON responses without calling
+  `exit()`, including raw body inspection for JSON/XML/form payloads.
+- **Scheduled retraining:** added opt-in `aiwaf:train` scheduling to Laravel's
+  `AiwafServiceProvider` (`aiwaf.training.schedule_enabled` / `AIWAF_TRAIN_SCHEDULE_ENABLED`,
+  `aiwaf.training.schedule_cron` / `AIWAF_TRAIN_SCHEDULE_CRON`) and Symfony Scheduler support
+  (`TrainMessage`, `TrainMessageHandler`, `TrainScheduleProvider`).
+- **Shared fixture & RCE sync check:** added `tests/fixtures/manifest.json` (pinned to monorepo
+  commit `b8ac116`), `tools/check_fixtures.php` (also checks `RcePolicy.php` rule IDs against
+  `rce.rs` with `--monorepo=...`), and a CI step in `.github/workflows/ci.yml`.
+- **SQL benchmark & fuzz targets:** ported `scripts/sql_benchmark.py` to
+  `tools/sql_benchmark.php` and added `nikic/php-fuzzer` targets under `fuzz/` for
+  `SqlTokenizer`, `RcePolicy`, and `RouteRisks::compileRoute`.
+
 ## 1.3.0 — 2026-12-18
 
 **Retrain after upgrading.** The feature log now records each client's real burst count (see

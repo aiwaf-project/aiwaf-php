@@ -78,5 +78,10 @@ return [
         // Most keywords one training run learns (10 unless set).
         'dynamic_top_n' => env('AIWAF_DYNAMIC_TOP_N'),
     ],
+    'training' => [
+        // Opt-in automatic retraining via Laravel's scheduler (`php artisan schedule:run`).
+        'schedule_enabled' => env('AIWAF_TRAIN_SCHEDULE_ENABLED', false),
+        'schedule_cron' => env('AIWAF_TRAIN_SCHEDULE_CRON', '0 3 * * *'),
+    ],
     'exempt_paths' => ['/favicon.ico', '/robots.txt', '/health', '/healthz', '/status', '/ping', '/metrics'],
 ];

@@ -14,7 +14,9 @@
       "nikic/php-parser": "^4.15 || ^5.0"
     },
     "suggest": {
-      "ext-redis": "Required only when using AIWAF\\Adapters\\RedisAdapter and Redis rate limit driver"
+      "ext-redis": "Required only when using AIWAF\\Adapters\\RedisAdapter and Redis rate limit driver",
+      "psr/http-server-middleware": "Required for PSR-15 MiddlewareInterface compliance in AIWAF\\Frameworks\\Psr15\\AiwafMiddleware",
+      "symfony/scheduler": "Required only for automated retraining via AIWAF\\Frameworks\\Symfony\\Scheduler\\TrainScheduleProvider"
     },
     "require-dev": {
       "phpunit/phpunit": "^9.6",

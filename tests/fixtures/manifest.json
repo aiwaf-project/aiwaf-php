@@ -1,0 +1,14 @@
+{
+  "monorepo": "https://github.com/aayushgauba/aiwaf",
+  "commit": "b8ac116",
+  "fixtures": {
+    "model_parity_cases.json": "8623604a593e0e616b5fe0d7ff8ffaee09e9250ccd904c52fabe381b7f09d266",
+    "ordinary_text.json": "cf76216c1a9e6cc5fa828ce2c5a22504e364cfac1d77e0e1900a83f8aa9219be",
+    "rce_cases.json": "86fb5daace3fbe24488f827352be74b26066574495a06ea7034e890a0d2f2c19",
+    "route_risk_cases.json": "f232cbeefed8ea47127314df4ef7e00f122507960b4fa0d1ccbb4288c3c3345c",
+    "route_schema_cases.json": "4e55b378efc7ae17ae81c06993ebf7c0c6f41a7ad73d242ae3d0bd06df02bf36",
+    "sql_header_cases.json": "be93ea1ffc52411d67da278a0a7de6d4984a7fca3026cfe11dcf726decdf1350",
+    "sql_injection_cases.json": "7b504aa41e75c911c48ac3038dfd9b37c6bce5673fdb474abd31a11bc15c158f",
+    "sql_path_cases.json": "68bafea787512a3455cadef721b0d86f210dd0d3f6ed1759cafaab28b3093a9f"
+  }
+}

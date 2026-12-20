@@ -206,19 +206,24 @@ class AIWAF
             && (float) $contentLength > $maxBodyBytes) {
             self::deny($ip, 'Request body too large', 413, false, null, 'request_shape');
         }
+        $providedBody = isset($routeOptions['raw_body']) && is_string($routeOptions['raw_body']) ? $routeOptions['raw_body'] : null;
         if (!$pathExempt && $maxBodyBytes > 0 && ($contentLength === null || !ctype_digit((string) $contentLength))
             && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
-            $bodyStream = fopen('php://input', 'rb');
-            $bodyTooLarge = false;
-            if ($bodyStream === false) {
-                self::unavailable('Body size check failed: cannot open the request body');
+            if ($providedBody !== null) {
+                $bodyTooLarge = strlen($providedBody) > $maxBodyBytes;
             } else {
-                try {
-                    $bodyTooLarge = \AIWAF\Core\BodySizePolicy::exceeds($bodyStream, $maxBodyBytes);
-                } catch (\Throwable $e) {
-                    self::unavailable('Body size check failed: ' . $e->getMessage());
-                } finally {
-                    fclose($bodyStream);
+                $bodyStream = fopen('php://input', 'rb');
+                $bodyTooLarge = false;
+                if ($bodyStream === false) {
+                    self::unavailable('Body size check failed: cannot open the request body');
+                } else {
+                    try {
+                        $bodyTooLarge = \AIWAF\Core\BodySizePolicy::exceeds($bodyStream, $maxBodyBytes);
+                    } catch (\Throwable $e) {
+                        self::unavailable('Body size check failed: ' . $e->getMessage());
+                    } finally {
+                        fclose($bodyStream);
+                    }
                 }
             }
             if ($bodyTooLarge) {
@@ -248,7 +253,15 @@ class AIWAF
                 || $contentType === 'text/xml' || substr($contentType, -4) === '+xml'
                 || $contentType === 'multipart/form-data';
             if ($_POST === [] && $inspectableType && !($contentType === 'multipart/form-data' && $_FILES !== [])) {
-                $stream = fopen('php://input', 'rb');
+                if ($providedBody !== null) {
+                    $stream = fopen('php://temp', 'r+b');
+                    if ($stream !== false) {
+                        fwrite($stream, $providedBody);
+                        rewind($stream);
+                    }
+                } else {
+                    $stream = fopen('php://input', 'rb');
+                }
                 if ($stream !== false) {
                     $rawBody = \AIWAF\Core\SqlInjectionPolicy::readBody($stream, $encoding, $inspectionLimit);
                     fclose($stream);

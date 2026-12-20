@@ -66,6 +66,24 @@ class AiwafServiceProvider extends ServiceProvider
                     Console\AiwafInitCommand::class,
                 ]);
             }
+
+            if ($this->app !== null && method_exists($this->app, 'bound') && $this->app->bound('config')
+                && method_exists($this, 'callAfterResolving')
+                && class_exists(\Illuminate\Console\Scheduling\Schedule::class)) {
+                $config = $this->app->make('config');
+                if (is_object($config) && method_exists($config, 'get') && (bool) $config->get('aiwaf.training.schedule_enabled', false)) {
+                    $cron = trim((string) $config->get('aiwaf.training.schedule_cron', '0 3 * * *'));
+                    if ($cron === '') {
+                        $cron = '0 3 * * *';
+                    }
+                    $this->callAfterResolving(
+                        \Illuminate\Console\Scheduling\Schedule::class,
+                        static function (\Illuminate\Console\Scheduling\Schedule $schedule) use ($cron): void {
+                            $schedule->command('aiwaf:train')->cron($cron)->withoutOverlapping();
+                        }
+                    );
+                }
+            }
         }
     }
 

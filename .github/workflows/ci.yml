@@ -39,6 +39,9 @@ jobs:
       - name: CLI smoke
         run: php cli/detect_and_train.php
 
+      - name: Shared fixture integrity check
+        run: php tools/check_fixtures.php
+
       - name: PHPUnit
         run: php vendor/bin/phpunit --colors=never --do-not-cache-result
 
